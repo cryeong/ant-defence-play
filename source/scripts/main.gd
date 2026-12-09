@@ -17,11 +17,15 @@ const ANT_HOVER := 0.03
 const CANNON_RANGE := 4.0
 const SHOT_T_BASE := 0.4
 const SHOT_T_PER := 0.08
-const SHOT_SEGS := 20
+const SHOT_SEGS := 64
 const SHOT_FAIL_COOLDOWN := 0.6
 const MIN_TOP_Y := 5.3
 const OFFTOP_NAV := 0.6
-const MAX_TILT := 0.26
+const TILT_TAU := 0.15
+const ALIEN_FOOT := 0.2
+const CANNON_FOOT := 0.24
+const TREE_FOOT := 0.3
+const TREE_SLOT_R := 0.42
 const SPLASH_RADIUS := 0.55
 const SPLASH_EDGE := 0.5
 const CANNON_MIN_GAP := 0.5
@@ -135,6 +139,7 @@ class ProjData:
 	var flight := 1.0
 	var dmg := 1.0
 	var start := Vector3.ZERO
+	var cannon: CannonData = null
 
 class Puff:
 	var node: MeshInstance3D
@@ -192,6 +197,10 @@ var ghost_normal := Vector3.UP
 var qa_grid := false
 var qa_shells := false
 var qa_spots := false
+var qa_tilt := false
+var align_dbg := false
+var cam_side := 0.0
+var align_dbg_t := 0.0
 var spot_i := 0
 var spot_phase := 0
 var spot_wait := 0.0
@@ -298,6 +307,10 @@ var js_t := 0.0
 var auto_spin := false
 var rush := false
 var dbg_ant_scale := 1.0
+var tilt_k := 1.0
+var alien_up := Vector3.UP
+var alien_ground := Vector3.ZERO
+var alien_ground_ok := false
 var bot_upgrades := true
 
 func _ready() -> void:
@@ -309,6 +322,8 @@ func _ready() -> void:
 			for part in (q as String).trim_prefix("?").split("&"):
 				if part.begins_with("ants="):
 					dbg_ant_scale = clampf(float(part.substr(5)), 0.4, 3.0)
+				elif part.begins_with("tilt="):
+					tilt_k = clampf(float(part.substr(5)), 0.0, 1.0)
 	var f := FileAccess.open("res://data/game_data.json", FileAccess.READ)
 	data = JSON.parse_string(f.get_as_text())
 	door = _v3(data["door"])
@@ -333,8 +348,39 @@ func _ready() -> void:
 	_update_hud()
 	if autoplay != "":
 		print("AUTOPLAY start strategy=", autoplay)
-	if qa_grid:
-		_qa_grid()
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+	for s_ in slots:
+		var sd0: SlotData = s_
+		if sd0.type == "tree":
+			var fp := _footprint(sd0.pos, TREE_SLOT_R)
+			if fp["ok"]:
+				sd0.normal = fp["normal"]
+			_orient_marker(sd0)
+	if qa_tilt:
+		var ax0 := Vector3(float(data["tower_axis"][0]), 0, float(data["tower_axis"][1]))
+		for s_ in slots:
+			var sd1: SlotData = s_
+			print("TILT slot %s angle=%.0f" % [sd1.id, rad_to_deg(acos(clampf(sd1.normal.y, -1, 1)))])
+		var zz := -3.0
+		while zz <= 3.0:
+			var line := ""
+			var xx := -3.0
+			while xx <= 3.0:
+				var h := _ray(Vector3(xx, 14, zz), Vector3(xx, 0, zz))
+				var ch := "  "
+				if not h.is_empty() and (h["position"] as Vector3).y > 5.0:
+					var fp := _footprint(h["position"], CANNON_FOOT)
+					var an := rad_to_deg(acos(clampf((fp["normal"] as Vector3).y, -1, 1)))
+					var hn := rad_to_deg(acos(clampf((h["normal"] as Vector3).y, -1, 1)))
+					ch = "%d" % int(round(an / 10.0)) if an < 95 else "x"
+					line += ch + "%d " % int(round(hn / 10.0))
+				else:
+					line += ".. "
+				xx += 0.4
+			print("TILT " + line)
+			zz += 0.4
+		get_tree().quit()
 
 func _parse_args() -> void:
 	for a in OS.get_cmdline_user_args():
@@ -348,6 +394,10 @@ func _parse_args() -> void:
 			goo = int(a.substr(6))
 		elif a.begins_with("--camfollow="):
 			cam_follow = a.substr(12)
+		elif a.begins_with("--camside="):
+			cam_side = deg_to_rad(float(a.substr(10)))
+		elif a.begins_with("--camyaw="):
+			yaw = deg_to_rad(float(a.substr(9)))
 		elif a == "--alienshots":
 			alien_shots = true
 		elif a == "--noupg":
@@ -370,6 +420,12 @@ func _parse_args() -> void:
 			trail_life = 3.0
 		elif a == "--qagrid":
 			qa_grid = true
+		elif a.begins_with("--tilt="):
+			tilt_k = clampf(float(a.substr(7)), 0.0, 1.0)
+		elif a == "--qatilt":
+			qa_tilt = true
+		elif a == "--aligndbg":
+			align_dbg = true
 	if autoplay == "good":
 		bot_list = ["T1", "C5", "C1", "T2", "C2", "C3", "T3", "C8"]
 	elif autoplay == "minimal":
@@ -753,10 +809,13 @@ func _make_slot(id: String, type: String, pos: Vector3, normal: Vector3) -> Slot
 	sd.disc_mat = dmat
 	m.add_child(disc)
 	add_child(m)
-	m.global_transform = Transform3D(_basis_up(sd.normal), sd.pos + sd.normal * 0.03)
 	sd.marker = m
+	_orient_marker(sd)
 	slots.append(sd)
 	return sd
+
+func _orient_marker(sd: SlotData) -> void:
+	sd.marker.global_transform = Transform3D(_tilt_basis(sd.normal) * Basis(Vector3.UP, sd.marker.rotation.y), sd.pos + sd.normal * 0.03)
 
 # ---------------------------------------------------------------- free cannon placement
 func _placement_problem(p: Vector3, _n: Vector3 = Vector3.UP) -> String:
@@ -780,40 +839,76 @@ func _placement_problem(p: Vector3, _n: Vector3 = Vector3.UP) -> String:
 			return "Too close to another cannon."
 	return ""
 
-# seat a cannon on the surface: footprint-averaged height and a slightly tilted normal
-func _seat(p: Vector3) -> Dictionary:
-	var offs := [Vector3.ZERO, Vector3(0.2, 0, 0), Vector3(-0.2, 0, 0), Vector3(0, 0, 0.2), Vector3(0, 0, -0.2)]
-	var sum_y := 0.0
-	var max_y := -1000.0
-	var n := Vector3.ZERO
-	var cnt := 0
-	var center_y := p.y
-	for o in offs:
-		var q := PhysicsRayQueryParameters3D.create(p + o + Vector3(0, 0.6, 0), p + o - Vector3(0, 0.9, 0))
-		var h := get_world_3d().direct_space_state.intersect_ray(q)
-		if h.is_empty():
-			continue
-		var hp: Vector3 = h["position"]
-		sum_y += hp.y
-		max_y = maxf(max_y, hp.y)
-		n += (h["normal"] as Vector3).normalized()
-		cnt += 1
-		if o == Vector3.ZERO:
-			center_y = hp.y
-	if cnt == 0:
-		return {"pos": p, "normal": Vector3.UP}
-	var y := lerpf(sum_y / cnt, max_y, 0.5)
-	n = n.normalized()
-	if n.y < 0.2:
-		n = Vector3.UP
-	return {"pos": Vector3(p.x, y, p.z), "normal": n}
+# v3c: footprint-averaged surface under an object: least-squares plane through
+# downward rays on two rings across the footprint. Returns the surface point under p
+# (lifted so no sample pokes above it) and the plane normal.
+func _footprint(p: Vector3, radius: float, up_start := 0.6) -> Dictionary:
+	var pts: Array = []
+	var h0 := _ray(p + Vector3(0, up_start, 0), p - Vector3(0, 0.9, 0))
+	if not h0.is_empty():
+		pts.append(h0["position"])
+	for ring in [0.55, 1.0]:
+		var k := 6 if ring < 0.9 else 10
+		for i in k:
+			var an := TAU * float(i) / k + (0.3 if ring > 0.9 else 0.0)
+			var o: Vector3 = Vector3(cos(an), 0, sin(an)) * radius * ring
+			var h := _ray(p + o + Vector3(0, up_start, 0), p + o - Vector3(0, 0.9, 0))
+			if not h.is_empty():
+				var hp: Vector3 = h["position"]
+				# ignore hits far above/below the centre (walls, overhang edges)
+				if pts.is_empty() or absf(hp.y - (pts[0] as Vector3).y) < 0.6:
+					pts.append(hp)
+	if pts.is_empty():
+		return {"ok": false, "pos": p, "normal": Vector3.UP}
+	var c := Vector3.ZERO
+	for q in pts:
+		c += q
+	c /= pts.size()
+	var sxx := 0.0
+	var sxz := 0.0
+	var szz := 0.0
+	var sxy := 0.0
+	var szy := 0.0
+	for q in pts:
+		var d: Vector3 = q - c
+		sxx += d.x * d.x
+		sxz += d.x * d.z
+		szz += d.z * d.z
+		sxy += d.x * d.y
+		szy += d.z * d.y
+	var n := Vector3.UP
+	var det := sxx * szz - sxz * sxz
+	if pts.size() >= 3 and det > 1e-6:
+		var bx := (sxy * szz - szy * sxz) / det
+		var bz := (szy * sxx - sxy * sxz) / det
+		n = Vector3(-bx, 1.0, -bz).normalized()
+	# surface point straight below/above p on the fitted plane
+	var py := c.y - (n.x * (p.x - c.x) + n.z * (p.z - c.z)) / maxf(n.y, 0.2)
+	var sp := Vector3(p.x, py, p.z)
+	# don't sink into bumps: lift along the normal until every sample is below the base plane
+	var lift := 0.0
+	for q in pts:
+		lift = maxf(lift, n.dot(q - sp))
+	sp += n * lift
+	return {"ok": true, "pos": sp, "normal": n}
 
+func _seat(p: Vector3) -> Dictionary:
+	return _footprint(p, CANNON_FOOT)
+
+# basis that tilts local +Y from world up toward n by tilt_k (0 = upright, 1 = perpendicular)
 func _tilt_basis(n: Vector3) -> Basis:
-	var ang := acos(clampf(n.y, -1.0, 1.0))
-	if ang < 0.01:
+	if tilt_k <= 0.0:
 		return Basis.IDENTITY
-	var axis := Vector3.UP.cross(n).normalized()
-	return Basis(axis, minf(ang * 0.6, MAX_TILT))
+	var ang := acos(clampf(n.y, -1.0, 1.0)) * tilt_k
+	if ang < 0.005 or n.y <= -0.99:
+		return Basis.IDENTITY
+	var axis := Vector3.UP.cross(n)
+	if axis.length() < 1e-5:
+		return Basis.IDENTITY
+	return Basis(axis.normalized(), ang)
+
+func _up_of(b: Basis) -> Vector3:
+	return b.y.normalized()
 
 func _make_cannon_model(mat: Material) -> Dictionary:
 	var root := Node3D.new()
@@ -853,7 +948,7 @@ func _show_ghost(p: Vector3, n: Vector3) -> void:
 			(mi as MeshInstance3D).material_override = mat
 	ghost.visible = true
 	var dir := door - p
-	ghost.global_transform = Transform3D(_tilt_basis(n) * Basis(Vector3.UP, atan2(-dir.x, -dir.z)), p + Vector3(0, 0.06, 0))
+	ghost.global_transform = Transform3D(_tilt_basis(n) * Basis(Vector3.UP, atan2(-dir.x, -dir.z)), p + n * 0.005)
 	range_ring.visible = true
 	range_ring.global_position = p + Vector3(0, 0.25, 0)
 	popup.visible = true
@@ -1089,7 +1184,30 @@ func _start_next_order() -> void:
 		alien_state = "work"
 	alien_node_name = sd.id
 
+func _surface_basis(up: Vector3, yaw: float) -> Basis:
+	var fwd := Vector3(sin(yaw), 0.0, cos(yaw))
+	var f := fwd - up * fwd.dot(up)
+	if f.length() < 0.01:
+		f = Vector3.RIGHT - up * up.x
+	f = f.normalized()
+	var x := up.cross(f).normalized()
+	return Basis(x, up, f)
+
+func _alien_ground_update(dt: float) -> void:
+	align_dbg_t -= dt
+	var fp := _footprint(Vector3(alien_pos.x, alien_pos.y + 0.3, alien_pos.z), ALIEN_FOOT, 1.2)
+	if fp["ok"]:
+		alien_ground = fp["pos"]
+		alien_ground_ok = true
+		var target: Vector3 = Vector3.UP.slerp(fp["normal"], tilt_k) if tilt_k > 0.0 else Vector3.UP
+		var k := 1.0 - exp(-dt / TILT_TAU)
+		alien_up = alien_up.slerp(target, k).normalized()
+		if align_dbg and align_dbg_t <= 0.0:
+			align_dbg_t = 0.5
+			print("ALIGN alien state=%s ground_angle=%.0f up_angle=%.0f dy=%.3f" % [alien_state, rad_to_deg(acos(clampf((fp["normal"] as Vector3).y, -1, 1))), rad_to_deg(acos(clampf(alien_up.y, -1, 1))), alien_ground.y - alien_pos.y])
+
 func _alien_update(dt: float) -> void:
+	_alien_ground_update(dt)
 	if alien_state == "idle":
 		if orders.size() > 0:
 			_start_next_order()
@@ -1178,8 +1296,11 @@ func _update_alien_visuals(delta: float) -> void:
 		sway = 0.06 * sin(t * 1.1)
 		yaw_add = 0.25 * sin(t * 0.6)
 		sq = 1.0 + 0.03 * sin(t * 4.4)
-	alien.position = alien_pos
-	alien.rotation = Vector3(0, alien_yaw + yaw_add, 0)
+	var gy := alien_pos.y
+	if alien_ground_ok and alien_state != "hop":
+		gy = alien_ground.y
+	var ab := _surface_basis(alien_up, alien_yaw + yaw_add)
+	alien.global_transform = Transform3D(ab, Vector3(alien_pos.x, gy, alien_pos.z))
 	alien_body.position = Vector3(0, bob, 0)
 	alien_body.rotation = Vector3(lean, 0, sway)
 	var xz := 1.0 / sqrt(sq)
@@ -1504,18 +1625,21 @@ func build(sd: SlotData) -> bool:
 		return false
 	sd.built = true
 	sd.marker.visible = false
-	# flat pad hides the dome slope under the building
+	var tilt := _tilt_basis(sd.normal)
+	var upv := _up_of(tilt)
+	# thin pad along the surface normal, sunk into the ground so the base looks seated on slopes
 	var pad := MeshInstance3D.new()
 	var pm := CylinderMesh.new()
-	pm.top_radius = sd.radius * 0.95
-	pm.bottom_radius = sd.radius * 1.05
-	pm.height = 0.32
+	pm.top_radius = sd.radius * (0.8 if sd.type == "tree" else 0.95)
+	pm.bottom_radius = sd.radius * (0.85 if sd.type == "tree" else 1.0)
+	pm.height = 0.36
 	pm.radial_segments = 16
 	pad.mesh = pm
 	pad.material_override = mat_pad
 	add_child(pad)
-	pad.global_position = sd.pos + Vector3(0, -0.1, 0)
-	var top := sd.pos + Vector3(0, 0.06, 0)
+	pad.global_transform = Transform3D(tilt, sd.pos - upv * 0.2)
+	pad.visible = false
+	var top := sd.pos + upv * 0.005
 	var holder := Node3D.new()
 	add_child(holder)
 	holder.global_position = top
@@ -1540,6 +1664,7 @@ func build(sd: SlotData) -> bool:
 		var td := TreeData.new()
 		td.slot = sd
 		td.node = holder
+		holder.basis = tilt
 		td.timer = ORB_INTERVAL * 0.6
 		trees.append(td)
 	else:
@@ -1552,7 +1677,7 @@ func build(sd: SlotData) -> bool:
 		cd.mi = mi
 		cd.mi2 = cm["mi2"]
 		cd.barrel = cm["barrel"]
-		cd.tilt = _tilt_basis(sd.normal)
+		cd.tilt = tilt
 		holder.basis = cd.tilt * Basis(Vector3.UP, cd.yaw)
 		cannons.append(cd)
 	_update_hud()
@@ -1734,7 +1859,7 @@ func _spawn_orb(td: TreeData) -> void:
 	o.node.material_override = mat_orb
 	add_child(o.node)
 	var off := Vector3(rng.randf_range(-0.35, 0.35), 0, rng.randf_range(-0.35, 0.35))
-	o.base = td.slot.pos + Vector3(0, 1.45, 0) + off
+	o.base = td.slot.pos + _up_of(_tilt_basis(td.slot.normal)) * 1.45 + off
 	o.life = ORB_LIFE
 	o.value = ORB_VALUE
 	o.node.global_position = o.base
@@ -1899,7 +2024,7 @@ func step(dt: float) -> void:
 
 func _muzzle_at(cd: CannonData, yaw: float, pitch: float) -> Vector3:
 	var tip := Basis(Vector3.RIGHT, -(pitch - barrel_rest)) * barrel_tip
-	return cd.slot.pos + Vector3(0, 0.06, 0) + cd.tilt * (Basis(Vector3.UP, yaw) * (cannon_pivot + tip))
+	return cd.slot.pos + _up_of(cd.tilt) * 0.005 + cd.tilt * (Basis(Vector3.UP, yaw) * (cannon_pivot + tip))
 
 func _aim_local(cd: CannonData, dir: Vector3) -> Vector2:
 	var l := cd.tilt.inverse() * dir
@@ -2037,6 +2162,7 @@ func _pick_plan(cd: CannonData) -> Dictionary:
 func _fire(cd: CannonData, plan: Dictionary) -> void:
 	shots_fired += 1
 	var pd := ProjData.new()
+	pd.cannon = cd
 	pd.node = MeshInstance3D.new()
 	pd.node.mesh = mesh_proj
 	pd.node.material_override = mat_proj
@@ -2127,7 +2253,7 @@ func _update_camera(delta: float) -> void:
 		yaw += yaw_vel * delta
 		yaw_vel *= exp(-3.5 * delta)
 	if cam_follow == "alien":
-		yaw = lerp_angle(yaw, atan2(alien_pos.x, alien_pos.z), minf(1.0, delta * 10.0))
+		yaw = lerp_angle(yaw, atan2(alien_pos.x, alien_pos.z) + cam_side, minf(1.0, delta * 10.0))
 		cam_target = cam_target.lerp(alien_pos + Vector3(0, 0.3, 0), minf(1.0, delta * 10.0))
 	elif cam_follow == "climber" and _first_climber() != null:
 		var fc: AntData = _first_climber()
