@@ -1,11 +1,19 @@
 extends Node3D
-# Ant Defence v1 - mini 3D tower defence (Godot 4, Compatibility renderer, portrait web).
+# Ant Defence v2 (alien builder + big dark ants) - mini 3D tower defence (Godot 4, Compatibility renderer, portrait web).
 # Everything is built in code from data/game_data.json (layout_s50 scaled x20).
 
 const TREE_COST := 40
 const CANNON_COST := 50
 const START_GOO := 100
 const TOWER_MAX_HP := 20
+const BUILD_TIME := 1.8
+const UPGRADE_TIME := 1.5
+const ALIEN_SPEED := 5.0
+const ALIEN_STOP_TREE := 0.62
+const ALIEN_STOP_CANNON := 0.5
+const HOP_TIME := 0.6
+const ANT_BASE_SCALE := 3.0
+const ANT_HOVER := 0.03
 const CANNON_RANGE := 2.4
 const UPGRADE_COSTS := [60, 90]
 const LEVEL_DAMAGE := [1.0, 2.0, 3.0]
@@ -66,6 +74,12 @@ class SlotData:
 	var marker: Node3D
 	var built := false
 	var obj: Node3D
+	var reserved := false
+	var ring_mi: MeshInstance3D
+	var disc_mi: MeshInstance3D
+	var ring_mat: Material
+	var disc_mat: Material
+	var qlabel: Label3D
 
 class CannonData:
 	var slot: SlotData
@@ -159,7 +173,31 @@ var mat_orb: StandardMaterial3D
 var range_ring: MeshInstance3D
 var select_ring: MeshInstance3D
 var alien: Node3D
-var alien_base := Vector3.ZERO
+var alien_body: Node3D
+var alien_pos := Vector3.ZERO
+var alien_yaw := 0.0
+var alien_state := "idle"
+var alien_node_name := "START"
+var alien_pts := PackedVector3Array()
+var alien_i := 0
+var alien_hop_i := -1
+var alien_hop_t := 0.0
+var alien_hop_from := Vector3.ZERO
+var alien_hop_to := Vector3.ZERO
+var alien_work_t := 0.0
+var alien_work_total := 1.8
+var alien_anim_t := 0.0
+var alien_face := Vector3.ZERO
+var orders: Array = []
+var nav := {}
+var work_ring: MeshInstance3D
+var work_mat: ShaderMaterial
+var mat_marker_res: StandardMaterial3D
+var mat_marker_res_disc: StandardMaterial3D
+var cam_follow := ""
+var alien_shots := false
+var shot_run_n := 0
+var shot_work_n := 0
 var hill_mesh_inst: MeshInstance3D
 
 # UI
@@ -205,10 +243,12 @@ func _ready() -> void:
 		if typeof(q) == TYPE_STRING:
 			for part in (q as String).trim_prefix("?").split("&"):
 				if part.begins_with("ants="):
-					dbg_ant_scale = clampf(float(part.substr(5)), 1.0, 3.0)
+					dbg_ant_scale = clampf(float(part.substr(5)), 0.4, 3.0)
 	var f := FileAccess.open("res://data/game_data.json", FileAccess.READ)
 	data = JSON.parse_string(f.get_as_text())
 	door = _v3(data["door"])
+	var nf := FileAccess.open("res://data/nav.json", FileAccess.READ)
+	nav = JSON.parse_string(nf.get_as_text())
 	_make_materials()
 	_build_world()
 	_build_routes()
@@ -228,6 +268,12 @@ func _parse_args() -> void:
 			substeps = int(a.substr(11))
 		elif a.begins_with("--shots="):
 			shots_dir = a.substr(8)
+		elif a.begins_with("--goo="):
+			goo = int(a.substr(6))
+		elif a.begins_with("--camfollow="):
+			cam_follow = a.substr(12)
+		elif a == "--alienshots":
+			alien_shots = true
 		elif a == "--noupg":
 			bot_upgrades = false
 		elif a == "--rush":
@@ -244,6 +290,8 @@ func _parse_args() -> void:
 		bot_list = ["T1", "C5"]
 	elif autoplay == "mid":
 		bot_list = ["T1", "C5", "C7", "C9", "C2"]
+	elif autoplay == "qa":
+		bot_list = ["C10", "T1", "C5", "C9", "C7", "T2"]
 	elif autoplay == "notrees":
 		bot_list = ["C5", "C7", "C9", "C2", "C1", "C10", "C8", "C6", "C3", "C4"]
 
@@ -261,15 +309,21 @@ func _unshaded(c: Color, transparent := false) -> StandardMaterial3D:
 
 func _make_materials() -> void:
 	mat_ant = StandardMaterial3D.new()
-	mat_ant.albedo_color = Color(0.92, 0.2, 0.1)
-	mat_ant.emission_enabled = true
-	mat_ant.emission = Color(0.45, 0.06, 0.02)
-	mat_ant.roughness = 0.5
+	# dark red (#7d1313), drawn flat so the on-screen colour stays dark red under any light angle
+	mat_ant.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat_ant.albedo_color = Color(0.49, 0.075, 0.075)
+	# thin light outline keeps the dark ants readable on dark bark
+	var mat_outline := StandardMaterial3D.new()
+	mat_outline.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat_outline.albedo_color = Color(1.0, 0.84, 0.62)
+	mat_outline.cull_mode = BaseMaterial3D.CULL_FRONT
+	mat_outline.grow = true
+	mat_outline.grow_amount = 0.00042
+	mat_ant.next_pass = mat_outline
 	mat_boss = StandardMaterial3D.new()
-	mat_boss.albedo_color = Color(0.6, 0.2, 0.85)
-	mat_boss.emission_enabled = true
-	mat_boss.emission = Color(0.25, 0.05, 0.35)
-	mat_boss.roughness = 0.5
+	mat_boss.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat_boss.albedo_color = Color(0.42, 0.1, 0.5)
+	mat_boss.next_pass = mat_outline
 	mat_flash = _unshaded(Color(1, 1, 0.9))
 	mat_vcol = StandardMaterial3D.new()
 	mat_vcol.vertex_color_use_as_albedo = true
@@ -284,6 +338,10 @@ func _make_materials() -> void:
 	mat_marker_tree.cull_mode = BaseMaterial3D.CULL_DISABLED
 	mat_marker_cannon = _unshaded(Color(1.0, 0.7, 0.25, 0.55), true)
 	mat_marker_cannon.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mat_marker_res = _unshaded(Color(0.6, 0.9, 1.0, 0.7), true)
+	mat_marker_res.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mat_marker_res_disc = _unshaded(Color(0.6, 0.9, 1.0, 0.3), true)
+	mat_marker_res_disc.cull_mode = BaseMaterial3D.CULL_DISABLED
 	mat_pad = StandardMaterial3D.new()
 	mat_pad.albedo_color = Color(0.55, 0.4, 0.26)
 	mat_pad.roughness = 1.0
@@ -489,6 +547,8 @@ func _build_slots() -> void:
 		tm.ring_segments = 4
 		ring.mesh = tm
 		ring.material_override = mat_marker_tree if sd.type == "tree" else mat_marker_cannon
+		sd.ring_mi = ring
+		sd.ring_mat = ring.material_override
 		m.add_child(ring)
 		var disc := MeshInstance3D.new()
 		var dm := CylinderMesh.new()
@@ -500,6 +560,8 @@ func _build_slots() -> void:
 		var dmat: StandardMaterial3D = (mat_marker_tree if sd.type == "tree" else mat_marker_cannon).duplicate()
 		dmat.albedo_color.a = 0.22
 		disc.material_override = dmat
+		sd.disc_mi = disc
+		sd.disc_mat = dmat
 		m.add_child(disc)
 		add_child(m)
 		m.global_transform = Transform3D(_basis_up(sd.normal), sd.pos + sd.normal * 0.03)
@@ -515,13 +577,282 @@ func _basis_up(up: Vector3) -> Basis:
 func _build_alien() -> void:
 	var sc: PackedScene = load("res://assets/alien.glb")
 	alien = Node3D.new()
+	alien_body = Node3D.new()
+	alien.add_child(alien_body)
 	var inst := sc.instantiate() as Node3D
 	var h := float(data["alien"]["height"])
 	inst.scale = Vector3.ONE * (h / 0.977)
-	alien.add_child(inst)
+	alien_body.add_child(inst)
 	add_child(alien)
-	alien_base = _v3(data["alien"]["pos"])
-	alien.position = alien_base
+	alien_pos = _v3(data["alien"]["pos"])
+	alien.position = alien_pos
+	# progress ring shown above the alien while it works
+	var sh := Shader.new()
+	sh.code = """shader_type spatial;
+render_mode unshaded, depth_test_disabled, cull_disabled;
+uniform float progress = 0.0;
+uniform vec4 col_fill : source_color = vec4(1.0, 0.82, 0.25, 1.0);
+uniform vec4 col_bg : source_color = vec4(0.08, 0.1, 0.18, 0.8);
+void vertex() {
+	MODELVIEW_MATRIX = VIEW_MATRIX * mat4(INV_VIEW_MATRIX[0], INV_VIEW_MATRIX[1], INV_VIEW_MATRIX[2], MODEL_MATRIX[3]);
+}
+void fragment() {
+	vec2 p = UV - vec2(0.5);
+	float r = length(p) * 2.0;
+	float ang = atan(p.x, -p.y);
+	if (ang < 0.0) { ang += 6.2831853; }
+	float a = ang / 6.2831853;
+	float ring = smoothstep(0.58, 0.64, r) * (1.0 - smoothstep(0.95, 1.0, r));
+	vec4 c = a <= progress ? col_fill : col_bg;
+	ALBEDO = c.rgb;
+	ALPHA = c.a * ring;
+}
+"""
+	work_mat = ShaderMaterial.new()
+	work_mat.shader = sh
+	work_ring = MeshInstance3D.new()
+	var qm := QuadMesh.new()
+	qm.size = Vector2(0.7, 0.7)
+	work_ring.mesh = qm
+	work_ring.material_override = work_mat
+	work_ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	work_ring.visible = false
+	add_child(work_ring)
+
+# ---------------------------------------------------------------- alien orders (walk, work, queue)
+func _nav_path(a: String, b: String) -> Dictionary:
+	var paths: Dictionary = nav["paths"]
+	var out := PackedVector3Array()
+	if paths.has(a + "|" + b):
+		var e: Dictionary = paths[a + "|" + b]
+		for p in e["pts"]:
+			out.append(_v3(p))
+		return {"pts": out, "hop": int(e["hop"])}
+	if paths.has(b + "|" + a):
+		var e2: Dictionary = paths[b + "|" + a]
+		var pts: Array = e2["pts"]
+		for i in range(pts.size() - 1, -1, -1):
+			out.append(_v3(pts[i]))
+		var h := int(e2["hop"])
+		return {"pts": out, "hop": (pts.size() - 2 - h) if h >= 0 else -1}
+	return {"pts": out, "hop": -1}
+
+func _set_marker_reserved(sd: SlotData, on: bool) -> void:
+	if on:
+		sd.marker.visible = true
+		sd.ring_mi.material_override = mat_marker_res
+		sd.disc_mi.material_override = mat_marker_res_disc
+	else:
+		sd.ring_mi.material_override = sd.ring_mat
+		sd.disc_mi.material_override = sd.disc_mat
+		sd.marker.visible = not sd.built
+
+func _refresh_queue_labels() -> void:
+	for s in slots:
+		var sd0: SlotData = s
+		if sd0.qlabel:
+			sd0.qlabel.visible = false
+	for i in orders.size():
+		var o: Dictionary = orders[i]
+		var sd: SlotData = o["slot"]
+		if sd.qlabel == null:
+			var l := Label3D.new()
+			l.font_size = 64
+			l.outline_size = 12
+			l.pixel_size = 0.0045
+			l.outline_size = 14
+			l.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+			l.no_depth_test = true
+			l.modulate = Color(0.8, 0.95, 1.0)
+			add_child(l)
+			l.global_position = sd.pos + Vector3(0, 0.8, 0)
+			sd.qlabel = l
+		sd.qlabel.text = str(i + 1)
+		sd.qlabel.visible = true
+
+func order_build(sd: SlotData) -> bool:
+	var cost := TREE_COST if sd.type == "tree" else CANNON_COST
+	if sd.built or sd.reserved or goo < cost or state == "over" or state == "won":
+		return false
+	goo -= cost
+	sd.reserved = true
+	orders.append({"kind": "build", "slot": sd, "cannon": null})
+	_set_marker_reserved(sd, true)
+	_spawn_floater(sd.pos + Vector3(0, 0.9, 0), "-%d" % cost, Color(1, 0.8, 0.4))
+	_refresh_queue_labels()
+	if orders.size() > 1:
+		_show_toast("Queued - the alien will get to it (#%d)" % orders.size(), 1.8)
+	_update_hud()
+	return true
+
+func order_upgrade(cd: CannonData) -> bool:
+	if cd == null or cd.level >= 3 or cd.slot.reserved or state == "over" or state == "won":
+		return false
+	var uc: int = UPGRADE_COSTS[cd.level - 1]
+	if goo < uc:
+		return false
+	goo -= uc
+	cd.slot.reserved = true
+	orders.append({"kind": "upgrade", "slot": cd.slot, "cannon": cd})
+	_set_marker_reserved(cd.slot, true)
+	_spawn_floater(cd.slot.pos + Vector3(0, 0.9, 0), "-%d" % uc, Color(1, 0.8, 0.4))
+	_refresh_queue_labels()
+	if orders.size() > 1:
+		_show_toast("Queued - the alien will get to it (#%d)" % orders.size(), 1.8)
+	_update_hud()
+	return true
+
+func _clear_orders() -> void:
+	orders.clear()
+	for s in slots:
+		var sd: SlotData = s
+		sd.reserved = false
+		if sd.qlabel:
+			sd.qlabel.visible = false
+		_set_marker_reserved(sd, false)
+		if not sd.built:
+			sd.marker.visible = false
+	alien_state = "idle"
+	work_ring.visible = false
+
+func _start_next_order() -> void:
+	var o: Dictionary = orders[0]
+	var sd: SlotData = o["slot"]
+	alien_face = sd.pos
+	alien_work_total = BUILD_TIME if o["kind"] == "build" else UPGRADE_TIME
+	alien_work_t = 0.0
+	alien_pts = PackedVector3Array()
+	alien_hop_i = -1
+	alien_i = 1
+	if alien_node_name != sd.id:
+		var stop := ALIEN_STOP_TREE if sd.type == "tree" else ALIEN_STOP_CANNON
+		var np := _nav_path(alien_node_name, sd.id)
+		var raw: PackedVector3Array = np["pts"]
+		var hop: int = np["hop"]
+		if raw.size() >= 2:
+			var endi := raw.size() - 1
+			if hop < 0:
+				while endi > 0 and raw[endi].distance_to(sd.pos) < stop:
+					endi -= 1
+			var si := 0
+			var bd := 1e9
+			for i in mini(raw.size(), 14):
+				var d := raw[i].distance_to(alien_pos)
+				if d < bd:
+					bd = d
+					si = i
+			alien_pts.append(alien_pos)
+			for i in range(si + 1, endi + 1):
+				alien_pts.append(raw[i])
+			if hop >= 0:
+				alien_hop_i = maxi(0, hop - si)
+	if alien_pts.size() >= 2:
+		alien_state = "run"
+	else:
+		alien_state = "work"
+	alien_node_name = sd.id
+
+func _alien_update(dt: float) -> void:
+	if alien_state == "idle":
+		if orders.size() > 0:
+			_start_next_order()
+	if alien_state == "run":
+		var move := ALIEN_SPEED * dt
+		while move > 0.0 and alien_i < alien_pts.size() and alien_state == "run":
+			if alien_hop_i >= 0 and alien_i == alien_hop_i + 1:
+				alien_state = "hop"
+				alien_hop_t = 0.0
+				alien_hop_from = alien_pos
+				alien_hop_to = alien_pts[alien_i]
+				break
+			var tgt := alien_pts[alien_i]
+			var d := alien_pos.distance_to(tgt)
+			var dirv := tgt - alien_pos
+			if Vector2(dirv.x, dirv.z).length() > 0.001:
+				alien_yaw = lerp_angle(alien_yaw, atan2(dirv.x, dirv.z), minf(1.0, dt * 14.0))
+			if d <= move:
+				alien_pos = tgt
+				move -= d
+				alien_i += 1
+			else:
+				alien_pos += dirv / d * move
+				move = 0.0
+		if alien_state == "run" and alien_i >= alien_pts.size():
+			alien_state = "work"
+			alien_work_t = 0.0
+	elif alien_state == "hop":
+		alien_hop_t += dt / HOP_TIME
+		var f := clampf(alien_hop_t, 0.0, 1.0)
+		alien_pos = alien_hop_from.lerp(alien_hop_to, f) + Vector3(0, sin(f * PI) * 0.9, 0)
+		var dh := alien_hop_to - alien_hop_from
+		alien_yaw = lerp_angle(alien_yaw, atan2(dh.x, dh.z), minf(1.0, dt * 14.0))
+		if f >= 1.0:
+			alien_pos = alien_hop_to
+			alien_i += 1
+			alien_hop_i = -1
+			alien_state = "run"
+	elif alien_state == "work":
+		var to := alien_face - alien_pos
+		alien_yaw = lerp_angle(alien_yaw, atan2(to.x, to.z), minf(1.0, dt * 12.0))
+		alien_work_t += dt
+		if alien_work_t >= alien_work_total:
+			_finish_order()
+
+func _finish_order() -> void:
+	var o: Dictionary = orders.pop_front()
+	var sd: SlotData = o["slot"]
+	sd.reserved = false
+	if o["kind"] == "build":
+		build(sd)
+		_spawn_floater(sd.pos + Vector3(0, 1.3, 0), "Planted!" if sd.type == "tree" else "Built!", Color(1, 1, 0.7))
+	else:
+		_finish_upgrade(o["cannon"])
+	_set_marker_reserved(sd, false)
+	alien_state = "idle"
+	work_ring.visible = false
+	_refresh_queue_labels()
+	_update_hud()
+
+func _update_alien_visuals(delta: float) -> void:
+	alien_anim_t += delta
+	var t := alien_anim_t
+	var bob := 0.0
+	var lean := 0.0
+	var sway := 0.0
+	var sq := 1.0
+	var yaw_add := 0.0
+	if alien_state == "run":
+		var w := t * 16.0
+		bob = 0.13 * absf(sin(w))
+		lean = 0.3
+		sway = 0.12 * sin(w)
+		sq = 1.0 + 0.05 * sin(w * 2.0)
+	elif alien_state == "hop":
+		lean = -0.15
+		sq = 1.1
+	elif alien_state == "work":
+		var w2 := t * 11.0
+		bob = 0.05 * absf(sin(w2))
+		lean = 0.15 + 0.4 * maxf(0.0, sin(w2))
+		sway = 0.06 * sin(w2 * 0.5)
+		sq = 1.0 - 0.06 * maxf(0.0, sin(w2))
+	else:
+		bob = 0.015 * absf(sin(t * 2.2))
+		sway = 0.06 * sin(t * 1.1)
+		yaw_add = 0.25 * sin(t * 0.6)
+		sq = 1.0 + 0.03 * sin(t * 4.4)
+	alien.position = alien_pos
+	alien.rotation = Vector3(0, alien_yaw + yaw_add, 0)
+	alien_body.position = Vector3(0, bob, 0)
+	alien_body.rotation = Vector3(lean, 0, sway)
+	var xz := 1.0 / sqrt(sq)
+	alien_body.scale = Vector3(xz, sq, xz)
+	if alien_state == "work":
+		work_ring.visible = true
+		work_ring.global_position = alien_pos + Vector3(0, 1.3, 0)
+		work_mat.set_shader_parameter("progress", clampf(alien_work_t / alien_work_total, 0.0, 1.0))
+	else:
+		work_ring.visible = false
 
 # ---------------------------------------------------------------- UI
 func _sb(c: Color, r := 22) -> StyleBoxFlat:
@@ -750,6 +1081,11 @@ func _select_slot(sd: SlotData) -> void:
 
 func _refresh_popup() -> void:
 	var sd := selected
+	if sd.reserved:
+		popup_title.text = ("Tree " if sd.type == "tree" else "Cannon ") + sd.id + " - queued"
+		popup_info.text = "Already paid. The alien will get to it in order."
+		popup_build.visible = false
+		return
 	if sd.built:
 		popup_title.text = ("Tree " if sd.type == "tree" else "Cannon ") + sd.id
 		if sd.type == "tree":
@@ -791,9 +1127,9 @@ func _close_popup() -> void:
 
 func _on_build_pressed() -> void:
 	if selected and not selected.built:
-		build(selected)
+		order_build(selected)
 	elif selected and selected.type == "cannon":
-		upgrade(_cannon_at(selected))
+		order_upgrade(_cannon_at(selected))
 	_close_popup()
 
 func _cannon_at(sd: SlotData) -> CannonData:
@@ -802,25 +1138,17 @@ func _cannon_at(sd: SlotData) -> CannonData:
 			return c
 	return null
 
-func upgrade(cd: CannonData) -> bool:
-	if cd == null or cd.level >= 3:
-		return false
-	var uc: int = UPGRADE_COSTS[cd.level - 1]
-	if goo < uc:
-		return false
-	goo -= uc
+func _finish_upgrade(cd: CannonData) -> void:
 	cd.level += 1
 	if cd.mi:
 		cd.mi.material_override = mat_vcol_lv[cd.level - 1]
 	_spawn_floater(cd.muzzle + Vector3(0, 0.6, 0), "Lv %d!" % cd.level, Color(1, 0.9, 0.4))
 	_update_hud()
-	return true
 
 func build(sd: SlotData) -> bool:
-	var cost := TREE_COST if sd.type == "tree" else CANNON_COST
-	if sd.built or goo < cost:
+	# called when the alien finishes the job (Goo was already spent when the order was placed)
+	if sd.built:
 		return false
-	goo -= cost
 	sd.built = true
 	sd.marker.visible = false
 	# flat pad hides the dome slope under the building
@@ -868,7 +1196,6 @@ func build(sd: SlotData) -> bool:
 		cd.mi = mi
 		holder.rotation.y = cd.yaw
 		cannons.append(cd)
-	_spawn_floater(top + Vector3(0, 0.8, 0), "-%d" % cost, Color(1, 0.8, 0.4))
 	_update_hud()
 	return true
 
@@ -960,8 +1287,9 @@ func _place_ant(a: AntData) -> void:
 	var lat := (a.lateral + 0.035 * sin(game_time * 2.3 + a.phase)) * taper
 	var b := Basis(x, y, f)
 	b = b.rotated(y, 0.18 * sin(game_time * 16.0 + a.phase))
-	var sc := (1.7 if a.boss else 1.0) * float(data["scale"]) * dbg_ant_scale
-	a.pos = p + x * lat
+	var size_f := (1.7 if a.boss else 1.0) * ANT_BASE_SCALE * dbg_ant_scale
+	var sc := size_f * float(data["scale"])
+	a.pos = p + x * lat + y * (ANT_HOVER * size_f)
 	a.node.global_transform = Transform3D(b.scaled_local(Vector3.ONE * sc), a.pos)
 
 func _damage_ant(a: AntData, dmg: float) -> void:
@@ -995,6 +1323,7 @@ func _ant_reached(a: AntData) -> void:
 
 func _end_game(won: bool) -> void:
 	state = "won" if won else "over"
+	_clear_orders()
 	_close_popup()
 	_update_route_indicators()
 	overlay.visible = true
@@ -1056,6 +1385,7 @@ func step(dt: float) -> void:
 		if countdown <= 0.0:
 			start_wave()
 	if state == "build" or state == "wave":
+		_alien_update(dt)
 		# spawning
 		if state == "wave" and spawn_queue.size() > 0:
 			spawn_timer -= dt
@@ -1199,11 +1529,10 @@ func _update_visuals(delta: float) -> void:
 	for rd in routes:
 		(rd as RouteData).arrow.position.y = (rd as RouteData).pts[0].y + 0.75 + 0.15 * sin(t * 4.0)
 	mat_route.albedo_color.a = 0.35 + 0.2 * sin(t * 4.0)
+	mat_marker_res.albedo_color.a = 0.45 + 0.3 * sin(t * 5.0)
+	mat_marker_res_disc.albedo_color.a = 0.2 + 0.12 * sin(t * 5.0)
 	if alien:
-		alien.position = alien_base + Vector3(0, 0.015 * absf(sin(t * 2.2)), 0)
-		alien.rotation = Vector3(0, 0.25 * sin(t * 0.6), 0.06 * sin(t * 1.1))
-		var sq := 1.0 + 0.03 * sin(t * 4.4)
-		alien.scale = Vector3(1.0 / sqrt(sq), sq, 1.0 / sqrt(sq))
+		_update_alien_visuals(delta)
 	if toast_t > 0.0:
 		toast_t -= delta
 		toast.modulate.a = clampf(toast_t / 0.6, 0.0, 1.0)
@@ -1214,6 +1543,13 @@ func _update_camera(delta: float) -> void:
 	elif touches.is_empty():
 		yaw += yaw_vel * delta
 		yaw_vel *= exp(-3.5 * delta)
+	if cam_follow == "alien":
+		yaw = lerp_angle(yaw, atan2(alien_pos.x, alien_pos.z), minf(1.0, delta * 10.0))
+		cam_target = cam_target.lerp(alien_pos + Vector3(0, 0.3, 0), minf(1.0, delta * 10.0))
+	elif cam_follow == "ant" and ants.size() > 0:
+		var fa: AntData = ants[0]
+		yaw = lerp_angle(yaw, atan2(fa.pos.x, fa.pos.z), minf(1.0, delta * 4.0))
+		cam_target = cam_target.lerp(fa.pos, minf(1.0, delta * 4.0))
 	var vs := get_viewport().get_visible_rect().size
 	var aspect := vs.x / maxf(1.0, vs.y)
 	var tv := tan(deg_to_rad(cam.fov * 0.5))
@@ -1342,7 +1678,7 @@ func _publish_js() -> void:
 		var vis := not cam.is_position_behind(sd.pos) and not _occluded(sd.pos + Vector3(0, 0.15, 0))
 		sl.append({"id": sd.id, "x": sp.x, "y": sp.y, "vis": vis, "built": sd.built})
 	var st := {"state": state, "wave": wave_idx + 1, "goo": goo, "hp": tower_hp, "ants": ants.size(), "kills": kills,
-		"cannons": cannons.size(), "trees": trees.size(), "orbs": orbs.size(), "popup": popup.visible,
+		"cannons": cannons.size(), "trees": trees.size(), "orbs": orbs.size(), "popup": popup.visible, "alien_state": alien_state, "queue": orders.size(), "alien_x": _screen_pos(alien_pos + Vector3(0, 0.4, 0)).x, "alien_y": _screen_pos(alien_pos + Vector3(0, 0.4, 0)).y,
 		"fps": Engine.get_frames_per_second(), "draw_calls": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_DRAW_CALLS_IN_FRAME),
 		"vw": get_viewport().get_visible_rect().size.x, "vh": get_viewport().get_visible_rect().size.y, "slots": sl}
 	JavaScriptBridge.eval("window.antdef = " + JSON.stringify(st) + ";", true)
@@ -1365,7 +1701,7 @@ func _bot(dt: float) -> void:
 			collect_orb(o, true)
 	for id in bot_list:
 		var sd := _slot_by_id(id)
-		if sd and not sd.built:
+		if sd and not sd.built and not sd.reserved:
 			if goo >= (TREE_COST if sd.type == "tree" else CANNON_COST):
 				if shots_dir != "" and shot_events.size() == 0:
 					if game_time < 3.0:
@@ -1374,28 +1710,28 @@ func _bot(dt: float) -> void:
 					shot_events.append("popup")
 					bot_t = 1.5
 					return
-				build(sd)
+				order_build(sd)
 				if selected == sd:
 					_close_popup()
 			break
 	var all_built := true
 	for id in bot_list:
 		var s3 := _slot_by_id(id)
-		if s3 and not s3.built:
+		if s3 and not s3.built and not s3.reserved:
 			all_built = false
 	if all_built and bot_upgrades:
 		for id in bot_list:
 			var s4 := _slot_by_id(id)
 			if s4.type == "cannon":
 				var cd4 := _cannon_at(s4)
-				if cd4.level < 3 and goo >= UPGRADE_COSTS[cd4.level - 1]:
-					upgrade(cd4)
+				if cd4 and not s4.reserved and cd4.level < 3 and goo >= UPGRADE_COSTS[cd4.level - 1]:
+					order_upgrade(cd4)
 					break
 	if state == "build":
 		var next_unbuilt := false
 		for id in bot_list:
 			var sd2 := _slot_by_id(id)
-			if sd2 and not sd2.built:
+			if sd2 and not sd2.built and not sd2.reserved:
 				var c := TREE_COST if sd2.type == "tree" else CANNON_COST
 				if goo >= c:
 					next_unbuilt = true
@@ -1406,6 +1742,14 @@ func _bot(dt: float) -> void:
 # ---------------------------------------------------------------- QA screenshots
 func _shots_tick() -> void:
 	shot_frame += 1
+	if alien_shots:
+		if alien_state == "run" and shot_frame % 10 == 0 and shot_run_n < 12:
+			_save_shot("alien_run_%02d" % shot_run_n)
+			shot_run_n += 1
+		elif alien_state == "work" and shot_frame % 7 == 0 and shot_work_n < 8:
+			_save_shot("alien_work_%02d" % shot_work_n)
+			shot_work_n += 1
+		return
 	if shot_frame % 45 == 0 or (shot_events.size() == 1 and popup.visible and shot_frame % 10 == 0):
 		var tag := "w%d_%s_t%04d" % [wave_idx + 1, state, int(game_time)]
 		if popup.visible:
