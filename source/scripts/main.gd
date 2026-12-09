@@ -15,17 +15,20 @@ const HOP_TIME := 0.6
 const ANT_BASE_SCALE := 3.0
 const ANT_HOVER := 0.03
 const CANNON_RANGE := 4.0
-const SHOT_GRAVITY := 14.0
-const SHOT_FLIGHT_BASE := 0.45
-const SHOT_FLIGHT_PER_UNIT := 0.11
+const SHOT_T_BASE := 0.4
+const SHOT_T_PER := 0.08
+const SHOT_SEGS := 20
+const SHOT_FAIL_COOLDOWN := 0.6
+const MIN_TOP_Y := 5.3
+const OFFTOP_NAV := 0.6
+const MAX_TILT := 0.26
 const SPLASH_RADIUS := 0.55
 const SPLASH_EDGE := 0.5
-const CANNON_MIN_GAP := 0.65
-const TREE_CLEAR := 0.8
-const TOWER_CLEAR := 0.95
-const DOOR_CLEAR := 0.85
-const PATH_CLEAR := 0.4
-const PLATEAU_MIN_NY := 0.8
+const CANNON_MIN_GAP := 0.5
+const TREE_CLEAR := 0.55
+const TOWER_CLEAR := 0.8
+const DOOR_CLEAR := 0.6
+const PATH_CLEAR := 0.3
 const UPGRADE_COSTS := [60, 90]
 const LEVEL_DAMAGE := [1.0, 2.0, 3.0]
 const LEVEL_INTERVAL := [0.8, 0.75, 0.6]
@@ -108,6 +111,10 @@ class CannonData:
 	var upgrade_t := 0.0
 	var ring: MeshInstance3D
 	var ring_mat: ShaderMaterial
+	var tilt := Basis.IDENTITY
+	var plan := {}
+	var plan_timer := 0.0
+	var fail := {}
 
 class TreeData:
 	var slot: SlotData
@@ -122,7 +129,8 @@ class OrbData:
 
 class ProjData:
 	var node: MeshInstance3D
-	var vel := Vector3.ZERO
+	var ctrl := Vector3.ZERO
+	var endp := Vector3.ZERO
 	var t := 0.0
 	var flight := 1.0
 	var dmg := 1.0
@@ -177,6 +185,18 @@ var game_time := 0.0
 var kills := 0
 var leaks := 0
 var shots_fired := 0
+var plan_fails := 0
+var shells_early := 0
+var shells_hit_target := 0
+var ghost_normal := Vector3.UP
+var qa_grid := false
+var qa_shells := false
+var qa_spots := false
+var spot_i := 0
+var spot_phase := 0
+var spot_wait := 0.0
+var trail_life := 0.6
+var shell_shots := 0
 var rng := RandomNumberGenerator.new()
 var selected: SlotData = null
 var door := Vector3.ZERO
@@ -313,6 +333,8 @@ func _ready() -> void:
 	_update_hud()
 	if autoplay != "":
 		print("AUTOPLAY start strategy=", autoplay)
+	if qa_grid:
+		_qa_grid()
 
 func _parse_args() -> void:
 	for a in OS.get_cmdline_user_args():
@@ -340,6 +362,14 @@ func _parse_args() -> void:
 			auto_spin = true
 		elif a == "--qaghost":
 			qa_ghost = true
+		elif a == "--qaspots":
+			qa_spots = true
+		elif a == "--qashells":
+			qa_shells = true
+		elif a == "--qatrails":
+			trail_life = 3.0
+		elif a == "--qagrid":
+			qa_grid = true
 	if autoplay == "good":
 		bot_list = ["T1", "C5", "C1", "T2", "C2", "C3", "T3", "C8"]
 	elif autoplay == "minimal":
@@ -350,6 +380,58 @@ func _parse_args() -> void:
 		bot_list = ["C5", "T1", "C1"]
 	elif autoplay == "notrees":
 		bot_list = ["C5", "C1", "C2", "C3", "C8"]
+
+func _qa_grid() -> void:
+	for w in 30:
+		await get_tree().physics_frame
+	var ax := Vector3(float(data["tower_axis"][0]), 8.0, float(data["tower_axis"][1]))
+	for k in 8:
+		var an := k * TAU / 8.0
+		var o := ax + Vector3(sin(an), 0, cos(an)) * 3.0
+		var h := _ray(o, ax)
+		print("GRID tower_r angle=%d r=%s" % [k * 45, ("%.2f" % Vector2(h["position"].x - ax.x, h["position"].z - ax.z).length()) if not h.is_empty() else "none"])
+	var counts := {}
+	var valid := 0
+	var total := 0
+	var navmax := 0.0
+	var navsum := 0.0
+	var step := 0.1
+	var z := 3.2
+	while z >= -3.2:
+		var line := ""
+		var x := -3.2
+		while x <= 3.2:
+			var h := _ray(Vector3(x, 14, z), Vector3(x, 0, z))
+			var ch := " "
+			if not h.is_empty() and (h["position"] as Vector3).y >= MIN_TOP_Y:
+				var sp := _seat(h["position"])
+				var pr := _placement_problem(sp["pos"], sp["normal"])
+				if pr == "":
+					ch = "."
+					valid += 1
+					var nd := astar.get_point_position(astar.get_closest_point(sp["pos"])).distance_to(sp["pos"])
+					navmax = maxf(navmax, nd)
+					navsum += nd
+				elif pr.begins_with("Too close to the tower"):
+					ch = "T"
+				elif pr.begins_with("That's the tower door"):
+					ch = "D"
+				elif pr.begins_with("That's the ants"):
+					ch = "R"
+				elif pr.begins_with("Too close to a tree"):
+					ch = "E"
+				else:
+					ch = "x"
+				total += 1
+				counts[ch] = int(counts.get(ch, 0)) + 1
+			line += ch
+			x += step
+		print("GRID |" + line + "|")
+		z -= step
+	print("GRID total=%d valid=%d (%.1f%%) counts=%s nav_dist max=%.2f avg=%.2f" % [total, valid, 100.0 * valid / maxi(1, total), str(counts), navmax, navsum / maxi(1, valid)])
+	var nonzone := valid + int(counts.get("x", 0))
+	print("GRID valid excluding tower/door/trail/tree zones: %.1f%%" % (100.0 * valid / maxi(1, nonzone)))
+	get_tree().quit()
 
 func _first_climber() -> AntData:
 	for a in ants:
@@ -677,20 +759,19 @@ func _make_slot(id: String, type: String, pos: Vector3, normal: Vector3) -> Slot
 	return sd
 
 # ---------------------------------------------------------------- free cannon placement
-func _placement_problem(p: Vector3, n: Vector3) -> String:
-	if n.y < PLATEAU_MIN_NY:
-		return "Too steep here."
-	var ci := astar.get_closest_point(p)
-	if ci < 0 or astar.get_point_position(ci).distance_to(p) > 0.45:
-		return "Cannons go on the grassy top."
+func _placement_problem(p: Vector3, _n: Vector3 = Vector3.UP) -> String:
+	# v3b: no slope rule. Only real overlaps, or clearly off the top of the hill.
 	var ax := Vector2(float(data["tower_axis"][0]), float(data["tower_axis"][1]))
 	if Vector2(p.x, p.z).distance_to(ax) < TOWER_CLEAR:
 		return "Too close to the tower."
-	if p.distance_to(door) < DOOR_CLEAR:
-		return "Keep the door clear."
+	if Vector2(p.x, p.z).distance_to(Vector2(door.x, door.z)) < DOOR_CLEAR:
+		return "That's the tower door - keep it clear."
+	var ci := astar.get_closest_point(p)
+	if p.y < MIN_TOP_Y or ci < 0 or astar.get_point_position(ci).distance_to(p) > OFFTOP_NAV:
+		return "That's off the top of the hill."
 	for q in r1_top:
 		if Vector2(p.x, p.z).distance_to(Vector2(q.x, q.z)) < PATH_CLEAR:
-			return "Keep the ants' path to the door clear."
+			return "That's the ants' trail - build right next to it."
 	for s in slots:
 		var sd: SlotData = s
 		if sd.type == "tree" and sd.pos.distance_to(p) < TREE_CLEAR:
@@ -698,6 +779,41 @@ func _placement_problem(p: Vector3, n: Vector3) -> String:
 		if sd.type == "cannon" and (sd.built or sd.reserved) and sd.pos.distance_to(p) < CANNON_MIN_GAP:
 			return "Too close to another cannon."
 	return ""
+
+# seat a cannon on the surface: footprint-averaged height and a slightly tilted normal
+func _seat(p: Vector3) -> Dictionary:
+	var offs := [Vector3.ZERO, Vector3(0.2, 0, 0), Vector3(-0.2, 0, 0), Vector3(0, 0, 0.2), Vector3(0, 0, -0.2)]
+	var sum_y := 0.0
+	var max_y := -1000.0
+	var n := Vector3.ZERO
+	var cnt := 0
+	var center_y := p.y
+	for o in offs:
+		var q := PhysicsRayQueryParameters3D.create(p + o + Vector3(0, 0.6, 0), p + o - Vector3(0, 0.9, 0))
+		var h := get_world_3d().direct_space_state.intersect_ray(q)
+		if h.is_empty():
+			continue
+		var hp: Vector3 = h["position"]
+		sum_y += hp.y
+		max_y = maxf(max_y, hp.y)
+		n += (h["normal"] as Vector3).normalized()
+		cnt += 1
+		if o == Vector3.ZERO:
+			center_y = hp.y
+	if cnt == 0:
+		return {"pos": p, "normal": Vector3.UP}
+	var y := lerpf(sum_y / cnt, max_y, 0.5)
+	n = n.normalized()
+	if n.y < 0.2:
+		n = Vector3.UP
+	return {"pos": Vector3(p.x, y, p.z), "normal": n}
+
+func _tilt_basis(n: Vector3) -> Basis:
+	var ang := acos(clampf(n.y, -1.0, 1.0))
+	if ang < 0.01:
+		return Basis.IDENTITY
+	var axis := Vector3.UP.cross(n).normalized()
+	return Basis(axis, minf(ang * 0.6, MAX_TILT))
 
 func _make_cannon_model(mat: Material) -> Dictionary:
 	var root := Node3D.new()
@@ -725,16 +841,19 @@ func _show_ghost(p: Vector3, n: Vector3) -> void:
 		ghost = gm["root"]
 		add_child(ghost)
 	ghost_active = true
+	var seat := _seat(p)
+	p = seat["pos"]
+	n = seat["normal"]
 	ghost_pos = p
+	ghost_normal = n
 	ghost_problem = _placement_problem(p, n)
 	var mat := mat_ghost_ok if ghost_problem == "" else mat_ghost_bad
 	for mi in [_first_mesh(ghost.get_child(0)), _first_mesh(ghost.get_child(1))]:
 		if mi:
 			(mi as MeshInstance3D).material_override = mat
 	ghost.visible = true
-	ghost.global_position = p + Vector3(0, 0.06, 0)
 	var dir := door - p
-	ghost.rotation.y = atan2(-dir.x, -dir.z)
+	ghost.global_transform = Transform3D(_tilt_basis(n) * Basis(Vector3.UP, atan2(-dir.x, -dir.z)), p + Vector3(0, 0.06, 0))
 	range_ring.visible = true
 	range_ring.global_position = p + Vector3(0, 0.25, 0)
 	popup.visible = true
@@ -750,7 +869,7 @@ func _refresh_ghost_popup() -> void:
 		popup_build.text = ("Build - %d Goo" % CANNON_COST) if goo >= CANNON_COST else ("Need %d Goo" % CANNON_COST)
 	else:
 		popup_title.text = "Can't build here"
-		popup_info.text = ghost_problem + " Tap another spot on the grassy top."
+		popup_info.text = ghost_problem + " Tap another spot."
 		popup_build.disabled = true
 		popup_build.text = "Not here"
 
@@ -760,7 +879,8 @@ func place_cannon(p: Vector3, id := "") -> bool:
 	if id == "":
 		placed_n += 1
 		id = "P%d" % placed_n
-	var sd := _make_slot(id, "cannon", p, Vector3.UP)
+	var seat := _seat(p)
+	var sd := _make_slot(id, "cannon", seat["pos"], seat["normal"])
 	if not order_build(sd):
 		sd.marker.queue_free()
 		slots.erase(sd)
@@ -1432,7 +1552,8 @@ func build(sd: SlotData) -> bool:
 		cd.mi = mi
 		cd.mi2 = cm["mi2"]
 		cd.barrel = cm["barrel"]
-		holder.rotation.y = cd.yaw
+		cd.tilt = _tilt_basis(sd.normal)
+		holder.basis = cd.tilt * Basis(Vector3.UP, cd.yaw)
 		cannons.append(cd)
 	_update_hud()
 	return true
@@ -1584,7 +1705,7 @@ func _end_game(won: bool) -> void:
 		overlay_info.text = "The ants took the tower on wave %d.\nAnts squashed: %d" % [wave_idx + 1, kills]
 	_update_hud()
 	if autoplay != "":
-		print("AUTOPLAY_RESULT strategy=%s result=%s wave=%d hp=%d kills=%d leaks=%d goo=%d built=%d time=%.0f" % [autoplay, state, wave_idx + 1, tower_hp, kills, leaks, goo, cannons.size() + trees.size(), game_time])
+		print("AUTOPLAY_RESULT strategy=%s result=%s wave=%d hp=%d kills=%d leaks=%d goo=%d built=%d time=%.0f shots=%d planfail=%d early=%d" % [autoplay, state, wave_idx + 1, tower_hp, kills, leaks, goo, cannons.size() + trees.size(), game_time, shots_fired, plan_fails, shells_early])
 
 func _on_restart() -> void:
 	get_tree().reload_current_scene()
@@ -1669,49 +1790,58 @@ func step(dt: float) -> void:
 					cd.upgrade_t = 0.0
 					cd.ring.visible = false
 					_finish_upgrade(cd)
-			var base := cd.slot.pos + Vector3(0, 0.06, 0)
-			var best: AntData = null
-			var bd := CANNON_RANGE
-			for a in ants:
-				var d := (a as AntData).pos.distance_to(base)
-				if d < bd:
-					bd = d
-					best = a
-			if best:
-				var sol := _solve_shot(cd, best)
-				var v0: Vector3 = sol["v0"]
-				var want := atan2(v0.x, v0.z)
-				cd.yaw = lerp_angle(cd.yaw, want, minf(1.0, dt * 10.0))
-				cd.pitch = lerpf(cd.pitch, atan2(v0.y, Vector2(v0.x, v0.z).length()), minf(1.0, dt * 10.0))
-				if cd.cooldown <= 0.0 and absf(angle_difference(cd.yaw, want)) < 0.4:
+			cd.plan_timer -= dt
+			if cd.plan_timer <= 0.0 or (not cd.plan.is_empty() and (cd.plan["ant"] as AntData).dead):
+				cd.plan_timer = 0.15
+				cd.plan = _pick_plan(cd)
+			if not cd.plan.is_empty():
+				var al := _aim_local(cd, cd.plan["dir"])
+				cd.yaw = lerp_angle(cd.yaw, al.x, minf(1.0, dt * 10.0))
+				cd.pitch = lerpf(cd.pitch, al.y, minf(1.0, dt * 10.0))
+				if cd.cooldown <= 0.0 and absf(angle_difference(cd.yaw, al.x)) < 0.12 and absf(cd.pitch - al.y) < 0.12:
 					cd.cooldown = LEVEL_INTERVAL[cd.level - 1]
 					cd.recoil = 1.0
-					_fire(cd, sol)
-			cd.node.rotation.y = cd.yaw
+					_fire(cd, cd.plan)
+					cd.plan = {}
+					cd.plan_timer = 0.0
 			if cd.barrel:
 				cd.barrel.rotation.x = -(cd.pitch - barrel_rest)
-			var s := 1.0 - 0.08 * cd.recoil
-			if cd.node.scale.x > 0.99 or cd.recoil > 0.0:
-				cd.node.scale = Vector3(1.0, s, 1.0)
-		# shells fly on a parabola and splash on impact
+			var sc := cd.node.scale
+			if sc.x > 0.99 or cd.recoil > 0.0:
+				sc = Vector3(1.0, 1.0 - 0.08 * cd.recoil, 1.0)
+			cd.node.basis = cd.tilt * Basis(Vector3.UP, cd.yaw) * Basis.from_scale(sc)
+		# shells follow a planned curve and burst on first contact
 		for p in projs.duplicate():
 			var pd: ProjData = p
-			pd.t = minf(pd.t + dt, pd.flight)
-			pd.node.global_position = pd.start + pd.vel * pd.t + Vector3(0, -0.5 * SHOT_GRAVITY * pd.t * pd.t, 0)
+			pd.t += dt
+			var u := clampf(pd.t / pd.flight, 0.0, 1.0)
+			var prev: Vector3 = pd.node.global_position
+			var np := _bez(pd.start, pd.ctrl, pd.endp, u)
+			var burst := u >= 1.0
+			if pd.t > 0.06:
+				var h := _ray(prev, np)
+				if not h.is_empty():
+					np = h["position"]
+					burst = true
+					if np.distance_to(pd.endp) > 0.8:
+						shells_early += 1
+					else:
+						shells_hit_target += 1
+			pd.node.global_position = np
 			if autoplay == "" or shots_dir != "":
 				var tr := Puff.new()
 				tr.trail = true
-				tr.life = 0.45
+				tr.life = trail_life
 				tr.node = MeshInstance3D.new()
 				tr.node.mesh = mesh_puff
 				tr.node.material_override = mat_trail
 				tr.node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				add_child(tr.node)
-				tr.node.global_position = pd.node.global_position
+				tr.node.global_position = np
 				tr.node.scale = Vector3.ONE * 0.15
 				puffs.append(tr)
-			if pd.t >= pd.flight:
-				_splash(pd.node.global_position, pd.dmg)
+			if burst:
+				_splash(np, pd.dmg)
 				pd.node.queue_free()
 				projs.erase(pd)
 		# trees -> orbs
@@ -1750,7 +1880,7 @@ func step(dt: float) -> void:
 		var pu: Puff = pf
 		pu.life -= dt
 		if pu.trail:
-			pu.node.scale = Vector3.ONE * 0.15 * clampf(pu.life / 0.45, 0.0, 1.0)
+			pu.node.scale = Vector3.ONE * 0.15 * clampf(pu.life / minf(trail_life, 0.6), 0.0, 1.0)
 		else:
 			var k := 1.0 - clampf(pu.life / 0.3, 0.0, 1.0)
 			pu.node.scale = Vector3.ONE * lerpf(0.3, SPLASH_RADIUS * 2.0, k)
@@ -1767,9 +1897,157 @@ func step(dt: float) -> void:
 			fd.node.queue_free()
 			floaters.erase(fd)
 
-func _muzzle_world(cd: CannonData) -> Vector3:
-	var tip := Basis(Vector3.RIGHT, -(cd.pitch - barrel_rest)) * barrel_tip
-	return cd.slot.pos + Vector3(0, 0.06, 0) + Basis(Vector3.UP, cd.yaw) * (cannon_pivot + tip)
+func _muzzle_at(cd: CannonData, yaw: float, pitch: float) -> Vector3:
+	var tip := Basis(Vector3.RIGHT, -(pitch - barrel_rest)) * barrel_tip
+	return cd.slot.pos + Vector3(0, 0.06, 0) + cd.tilt * (Basis(Vector3.UP, yaw) * (cannon_pivot + tip))
+
+func _aim_local(cd: CannonData, dir: Vector3) -> Vector2:
+	var l := cd.tilt.inverse() * dir
+	var hz := Vector2(l.x, l.z).length()
+	var yaw := atan2(l.x, l.z) if hz > 0.02 else cd.yaw
+	return Vector2(yaw, clampf(atan2(l.y, hz), 0.05, 1.45))
+
+func _ray(a: Vector3, b: Vector3) -> Dictionary:
+	var q := PhysicsRayQueryParameters3D.create(a, b)
+	return get_world_3d().direct_space_state.intersect_ray(q)
+
+func _bez(s0: Vector3, c: Vector3, e: Vector3, u: float) -> Vector3:
+	var w := 1.0 - u
+	return s0 * (w * w) + c * (2.0 * w * u) + e * (u * u)
+
+# true when the whole curve stays out of the hill/tower collision until the target area
+func _path_clear(s0: Vector3, c: Vector3, e: Vector3) -> bool:
+	var prev := s0
+	for i in range(1, SHOT_SEGS + 1):
+		var p := _bez(s0, c, e, float(i) / SHOT_SEGS)
+		var h := _ray(prev, p)
+		if not h.is_empty():
+			return (h["position"] as Vector3).distance_to(e) < 0.4
+		prev = p
+	return true
+
+func _search_curve(s0: Vector3, e: Vector3, a: AntData) -> Dictionary:
+	var ax := Vector3(float(data["tower_axis"][0]), 0.0, float(data["tower_axis"][1]))
+	var m := (s0 + e) * 0.5
+	var up := Vector3.UP
+	var dirs: Array = []
+	var rad := Vector3(e.x - ax.x, 0.0, e.z - ax.z)
+	if rad.length() > 0.05:
+		dirs.append(rad.normalized())
+	var rs: Array = _route_sample(routes[a.route], a.dist)
+	var nh := Vector3((rs[2] as Vector3).x, 0.0, (rs[2] as Vector3).z)
+	if nh.length() > 0.3:
+		nh = nh.normalized()
+		if dirs.is_empty() or dirs[0].dot(nh) < 0.9:
+			dirs.append(nh)
+	var cands: Array = []
+	for h in [0.9, 1.6, 2.6, 3.8]:
+		cands.append(m + up * h)
+	for dv in dirs:
+		for o in [0.8, 1.6, 2.6, 3.6]:
+			for h in [0.8, 2.0, 3.4]:
+				cands.append(m + up * h + dv * o)
+		for o in [1.0, 2.0, 3.0]:
+			for h in [1.0, 2.2, 3.5]:
+				cands.append(e + up * h + dv * o)
+	var scored: Array = []
+	for c in cands:
+		var cv: Vector3 = c
+		var pol := s0.distance_to(cv) + cv.distance_to(e)
+		scored.append([pol, cv])
+	scored.sort_custom(func(x, y): return x[0] < y[0])
+	for sc in scored:
+		var cv: Vector3 = sc[1]
+		# skip curves whose first leg points steeply down (cannon can't aim below its base)
+		if cv.y - s0.y < 0.05 * Vector2(cv.x - s0.x, cv.z - s0.z).length():
+			continue
+		if _path_clear(s0, cv, e):
+			var chord := s0.distance_to(e)
+			return {"ctrl": cv, "len": (2.0 * chord + float(sc[0])) / 3.0}
+	return {}
+
+func _solve_from(cd: CannonData, a: AntData, e: Vector3) -> Dictionary:
+	var base := cd.slot.pos + Vector3(0, 0.06, 0)
+	var tow := e - base
+	var pitch_est := clampf(atan2(tow.y, Vector2(tow.x, tow.z).length()) + 0.6, 0.3, 1.3)
+	var yaw_est := _aim_local(cd, tow.normalized()).x
+	var s_est := _muzzle_at(cd, yaw_est, pitch_est)
+	var res := {}
+	var s_fin := s_est
+	var c := Vector3.ZERO
+	for it in 3:
+		res = _search_curve(s_est, e, a)
+		if res.is_empty():
+			return {}
+		c = res["ctrl"]
+		var al := _aim_local(cd, (c - s_est).normalized())
+		s_fin = _muzzle_at(cd, al.x, al.y)
+		if s_fin.distance_to(s_est) < 0.06:
+			break
+		s_est = s_fin
+	if not _path_clear(s_fin, c, e):
+		return {}
+	res["start"] = s_fin
+	return res
+
+func _plan_shot(cd: CannonData, a: AntData) -> Dictionary:
+	var T := 0.8
+	var e := _ant_predict(a, a.dist + a.speed * T)
+	var res := _solve_from(cd, a, e)
+	if res.is_empty():
+		return {}
+	T = SHOT_T_BASE + SHOT_T_PER * float(res["len"])
+	var e2 := _ant_predict(a, a.dist + a.speed * T)
+	if e2.distance_to(e) > 0.15:
+		var res2 := _solve_from(cd, a, e2)
+		if not res2.is_empty():
+			res = res2
+			e = e2
+			T = SHOT_T_BASE + SHOT_T_PER * float(res2["len"])
+	var c: Vector3 = res["ctrl"]
+	var s0: Vector3 = res["start"]
+	return {"ant": a, "ctrl": c, "end": e, "T": T, "dir": (c - s0).normalized(), "start": s0}
+
+func _pick_plan(cd: CannonData) -> Dictionary:
+	var base := cd.slot.pos + Vector3(0, 0.06, 0)
+	for k in cd.fail.keys():
+		if float(cd.fail[k]) < game_time:
+			cd.fail.erase(k)
+	var near: Array = []
+	for a in ants:
+		var ad: AntData = a
+		var d := ad.pos.distance_to(base)
+		if d < CANNON_RANGE and not cd.fail.has(ad):
+			near.append([d, ad])
+	if near.is_empty():
+		return {}
+	near.sort_custom(func(x, y): return x[0] < y[0])
+	var tried := 0
+	for n in near:
+		if tried >= 4:
+			break
+		tried += 1
+		var pl := _plan_shot(cd, n[1])
+		if not pl.is_empty():
+			return pl
+		plan_fails += 1
+		cd.fail[n[1]] = game_time + SHOT_FAIL_COOLDOWN
+	return {}
+
+func _fire(cd: CannonData, plan: Dictionary) -> void:
+	shots_fired += 1
+	var pd := ProjData.new()
+	pd.node = MeshInstance3D.new()
+	pd.node.mesh = mesh_proj
+	pd.node.material_override = mat_proj
+	add_child(pd.node)
+	pd.start = plan["start"]
+	pd.ctrl = plan["ctrl"]
+	pd.endp = plan["end"]
+	pd.flight = plan["T"]
+	pd.node.global_position = pd.start
+	pd.dmg = LEVEL_DAMAGE[cd.level - 1]
+	projs.append(pd)
 
 func _ant_predict(a: AntData, d: float) -> Vector3:
 	var rd: RouteData = routes[a.route]
@@ -1785,30 +2063,6 @@ func _ant_predict(a: AntData, d: float) -> Vector3:
 	var taper := clampf(d / 1.0, 0.0, 1.0) * clampf((rd.length - d) / 1.5, 0.0, 1.0)
 	var size_f := (1.7 if a.boss else 1.0) * ANT_BASE_SCALE * dbg_ant_scale
 	return p + x * (a.lateral * taper) + y * (ANT_HOVER * size_f)
-
-func _solve_shot(cd: CannonData, a: AntData) -> Dictionary:
-	var start := _muzzle_world(cd)
-	var aim := a.pos
-	var T := SHOT_FLIGHT_BASE + SHOT_FLIGHT_PER_UNIT * start.distance_to(aim)
-	for k in 2:
-		aim = _ant_predict(a, a.dist + a.speed * T)
-		T = SHOT_FLIGHT_BASE + SHOT_FLIGHT_PER_UNIT * start.distance_to(aim)
-	var v0 := (aim - start + Vector3(0, 0.5 * SHOT_GRAVITY * T * T, 0)) / T
-	return {"start": start, "v0": v0, "T": T}
-
-func _fire(cd: CannonData, sol: Dictionary) -> void:
-	shots_fired += 1
-	var pd := ProjData.new()
-	pd.node = MeshInstance3D.new()
-	pd.node.mesh = mesh_proj
-	pd.node.material_override = mat_proj
-	add_child(pd.node)
-	pd.start = sol["start"]
-	pd.vel = sol["v0"]
-	pd.flight = sol["T"]
-	pd.node.global_position = pd.start
-	pd.dmg = LEVEL_DAMAGE[cd.level - 1]
-	projs.append(pd)
 
 func _splash(p: Vector3, dmg: float) -> void:
 	for a in ants.duplicate():
@@ -2029,7 +2283,7 @@ func _publish_js() -> void:
 		"cannons": cannons.size(), "trees": trees.size(), "orbs": orbs.size(), "popup": popup.visible, "alien_state": alien_state, "queue": orders.size(), "alien_x": _screen_pos(alien_pos + Vector3(0, 0.4, 0)).x, "alien_y": _screen_pos(alien_pos + Vector3(0, 0.4, 0)).y,
 		"fps": Engine.get_frames_per_second(), "draw_calls": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_DRAW_CALLS_IN_FRAME),
 		"vw": get_viewport().get_visible_rect().size.x, "vh": get_viewport().get_visible_rect().size.y, "slots": sl,
-		"ghost": {"active": ghost_active, "valid": ghost_active and ghost_problem == ""}, "spots": sp2, "dirs": next_dirs,
+		"ghost": {"active": ghost_active, "valid": ghost_active and ghost_problem == "", "problem": ghost_problem}, "spots": sp2, "dirs": next_dirs,
 		"btn": {"x": popup_build.get_global_rect().get_center().x, "y": popup_build.get_global_rect().get_center().y, "vis": popup.visible and popup_build.visible, "disabled": popup_build.disabled},
 		"door": {"x": _screen_pos(door).x, "y": _screen_pos(door).y}}
 	JavaScriptBridge.eval("window.antdef = " + JSON.stringify(st) + ";", true)
@@ -2092,12 +2346,60 @@ func _bot_qa_ghost() -> bool:
 		shot_events.append("ghost_done")
 	return false
 
+const QA_VALID := [Vector2(-2.4, 0.9), Vector2(-1.2, 1.7), Vector2(-0.3, -2.0), Vector2(1.2, -2.2), Vector2(2.5, 0.5), Vector2(1.5, 1.8)]
+const QA_INVALID := [Vector2(0.9, -0.5), Vector2(0.55, 1.2), Vector2(-1.5, -0.6), Vector2(-2.9, 1.0)]
+
+func _bot_qa_spots(dt: float) -> bool:
+	if shot_events.has("spots_done"):
+		return false
+	if game_time < 2.0:
+		return true
+	var nv := QA_VALID.size()
+	var total := nv + QA_INVALID.size()
+	if spot_i < total:
+		var sp: Vector2 = QA_VALID[spot_i] if spot_i < nv else QA_INVALID[spot_i - nv]
+		var h := _ray(Vector3(sp.x, 14, sp.y), Vector3(sp.x, 3, sp.y))
+		if spot_phase == 0:
+			if not h.is_empty():
+				_show_ghost(h["position"], (h["normal"] as Vector3).normalized())
+				print("AUTOPLAY spot %d (%.1f,%.1f) problem='%s' tilt=%.0fdeg" % [spot_i, sp.x, sp.y, ghost_problem, rad_to_deg(acos(clampf(ghost_normal.y, -1, 1)))])
+			spot_phase = 1
+			bot_t = 0.9
+		else:
+			_save_shot(("ghost_valid_%d" if spot_i < nv else "ghost_invalid_%d") % (spot_i if spot_i < nv else spot_i - nv))
+			spot_i += 1
+			spot_phase = 0
+			bot_t = 0.1
+		return true
+	if spot_i == total:
+		_close_popup()
+		for k in nv:
+			var sp2: Vector2 = QA_VALID[k]
+			var h2 := _ray(Vector3(sp2.x, 14, sp2.y), Vector3(sp2.x, 3, sp2.y))
+			if not h2.is_empty():
+				place_cannon(h2["position"])
+		spot_i += 1
+		spot_wait = 0.0
+		return true
+	spot_wait += 0.5
+	if cannons.size() >= nv or spot_wait > 40.0:
+		if not shot_events.has("sb"):
+			shot_events.append("sb")
+			bot_t = 2.0
+			return true
+		_save_shot("spots_built")
+		shot_events.append("spots_done")
+		get_tree().quit()
+	return true
+
 func _bot(dt: float) -> void:
 	bot_t -= dt
 	if bot_t > 0.0:
 		return
 	bot_t = 0.5
 	if qa_ghost and shots_dir != "" and _bot_qa_ghost():
+		return
+	if qa_spots and shots_dir != "" and _bot_qa_spots(dt):
 		return
 	if qa_ghost and shots_dir != "" and not shot_events.has("range_done"):
 		if shot_events.has("range_sel"):
@@ -2165,6 +2467,16 @@ func _shots_tick() -> void:
 		elif alien_state == "work" and shot_frame % 7 == 0 and shot_work_n < 8:
 			_save_shot("alien_work_%02d" % shot_work_n)
 			shot_work_n += 1
+		return
+	if qa_spots and not shot_events.has("spots_done"):
+		return
+	if qa_shells:
+		if projs.size() > 0 and wave_idx >= 2 and shot_frame % 8 == 0 and shell_shots < 160:
+			_save_shot("sh_%03d_w%d_t%04d" % [shell_shots, wave_idx + 1, int(game_time)])
+			shell_shots += 1
+		if (state == "over" or state == "won") and not shot_events.has("end"):
+			shot_events.append("end")
+			_save_end()
 		return
 	if qa_ghost and not shot_events.has("ghost_done"):
 		return

@@ -1,4 +1,4 @@
-// Ant Defence v3 web smoke test at iPhone size. Usage: node web_test_v3.js URL SHOT_DIR
+// Ant Defence v3b web smoke test at iPhone size. Usage: node web_test_v3.js URL SHOT_DIR
 const puppeteer = require('puppeteer-core');
 const [url, shots] = process.argv.slice(2);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -18,7 +18,19 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   console.log('loaded in', ((Date.now() - t0) / 1000).toFixed(1), 's', JSON.stringify(resp));
   const st = () => p.evaluate(() => window.antdef);
   let s = await st(); const K = 390 / s.vw;
-  const tap = async (x, y) => { await p.touchscreen.touchStart(x, y); await sleep(50); await p.touchscreen.touchEnd(); await sleep(900); };
+  const tap = async (x, y) => { await p.touchscreen.touchStart(x, y); await sleep(50); await p.touchscreen.touchEnd(); await sleep(650); };
+  // 0) dense screen-space tap grid over the plateau
+  {
+    const dx = s.door.x * K, dy = s.door.y * K;
+    const res = {}; let n = 0, ok = 0;
+    for (let gy = 10; gy <= 110; gy += 20) for (let gx = -140; gx <= 140; gx += 35) {
+      await tap(dx + gx, dy + gy); const q = await st();
+      if (!q.ghost.active) { const k = q.popup ? 'tree/cannon ring selected' : 'orb or sky'; res[k] = (res[k] || 0) + 1; continue; }
+      n++; if (q.ghost.valid) ok++; else res[q.ghost.problem] = (res[q.ghost.problem] || 0) + 1;
+    }
+    console.log('TAPGRID taps with ghost', n, 'valid', ok, (100 * ok / Math.max(1, n)).toFixed(1) + '%', JSON.stringify(res));
+    await tap(195, 120); s = await st();
+  }
   // 1) tap a free spot on the plateau -> ghost
   let placed = false;
   for (const sp of s.spots.filter(q => q.vis)) {
