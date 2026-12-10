@@ -198,6 +198,10 @@ var qa_grid := false
 var qa_shells := false
 var qa_spots := false
 var qa_tilt := false
+var qa_drag := false
+var qa_seatdiff := false
+var qa_drag_step := 0
+var qa_drag_pts: Array = []
 var align_dbg := false
 var cam_side := 0.0
 var align_dbg_t := 0.0
@@ -220,6 +224,25 @@ var touches := {}
 var press_pos := Vector2.ZERO
 var press_ms := 0
 var dragging := false
+# v3d drag-to-place
+var gest := ""
+var gest_index := -1
+var gest_press := Vector2.ZERO
+var gest_last := Vector2.ZERO
+var gest_ms := 0
+var gest_moved := false
+var gest_top_start := false
+var gest_had_ghost := false
+var gest_saved_pos := Vector3.ZERO
+var gest_saved_normal := Vector3.UP
+var grab_offset := Vector2.ZERO
+var ghost_off_top := false
+var drag_label: Label
+const FINGER_LIFT := 0.0
+const FLICK_MS := 280
+const FLICK_PX := 40.0
+var gest_on_ghost := false
+const FLICK_SPEED := 600.0  # viewport px per second
 var touch_blocked := false
 var pinch_d0 := 0.0
 var pinch_z0 := 1.0
@@ -348,6 +371,10 @@ func _ready() -> void:
 	_update_hud()
 	if autoplay != "":
 		print("AUTOPLAY start strategy=", autoplay)
+	if qa_seatdiff:
+		_qa_seatdiff()
+	if qa_drag:
+		_qa_drag()
 	await get_tree().physics_frame
 	await get_tree().physics_frame
 	for s_ in slots:
@@ -424,6 +451,10 @@ func _parse_args() -> void:
 			tilt_k = clampf(float(a.substr(7)), 0.0, 1.0)
 		elif a == "--qatilt":
 			qa_tilt = true
+		elif a == "--qadrag":
+			qa_drag = true
+		elif a == "--qaseatdiff":
+			qa_seatdiff = true
 		elif a == "--aligndbg":
 			align_dbg = true
 	if autoplay == "good":
@@ -436,6 +467,190 @@ func _parse_args() -> void:
 		bot_list = ["C5", "T1", "C1"]
 	elif autoplay == "notrees":
 		bot_list = ["C5", "C1", "C2", "C3", "C8"]
+
+func _qa_win(p: Vector2) -> Vector2:
+	var vs := get_viewport().get_visible_rect().size
+	var ws := Vector2(DisplayServer.window_get_size())
+	return Vector2(p.x * ws.x / vs.x, p.y * ws.y / vs.y)
+
+func _qa_touch(pos: Vector2, pressed: bool) -> void:
+	var e := InputEventScreenTouch.new()
+	e.index = 0
+	e.position = _qa_win(pos)
+	e.pressed = pressed
+	Input.parse_input_event(e)
+
+func _qa_drag_to(pos: Vector2) -> void:
+	var e := InputEventScreenDrag.new()
+	e.index = 0
+	e.position = _qa_win(pos)
+	e.relative = _qa_win(pos) - _qa_win(qa_last)
+	qa_last = pos
+	Input.parse_input_event(e)
+
+var qa_last := Vector2.ZERO
+
+func _qa_wait(sec: float) -> void:
+	await get_tree().create_timer(sec).timeout
+
+# find a screen point whose (lifted) sample lands on the top and is red/green as wanted
+func _qa_find_finger(want_valid: bool) -> Vector2:
+	var vs := get_viewport().get_visible_rect().size
+	var best := Vector2(-1, -1)
+	var y := vs.y * 0.62
+	while y > vs.y * 0.25:
+		var x := 30.0
+		while x < vs.x - 30:
+			var f := Vector2(x, y)
+			var hit := _ray_hit(f + Vector2(0, -FINGER_LIFT))
+			if not hit.is_empty() and _is_top_point(hit["position"]) and not _interactive_at(f):
+				var seat := _seat(hit["position"])
+				var prob := _placement_problem(seat["pos"], seat["normal"])
+				if (prob == "") == want_valid and (want_valid or ((seat["pos"] as Vector3).y >= MIN_TOP_Y and _is_top_point(seat["pos"]))):
+					return f
+			x += 14
+		y -= 14
+	return best
+
+func _qa_drag() -> void:
+	for w in 20:
+		await get_tree().physics_frame
+	await _qa_wait(0.5)
+	var red := _qa_find_finger(false)
+	var green := _qa_find_finger(true)
+	print("QADRAG red_finger=", red, " green_finger=", green, " vs=", get_viewport().get_visible_rect().size, " win=", DisplayServer.window_get_size())
+	# 1) press on the top at a red spot
+	qa_last = red
+	_qa_touch(red, true)
+	await _qa_wait(0.6)
+	print("QADRAG after press: ghost=", ghost_active, " problem='", ghost_problem, "' gest=", gest)
+	_save_shot("drag_red")
+	# 2) drag to a green spot in steps
+	for i in range(1, 13):
+		_qa_drag_to(red.lerp(green, float(i) / 12.0))
+		await _qa_wait(0.05)
+	await _qa_wait(0.4)
+	print("QADRAG after drag: ghost=", ghost_active, " problem='", ghost_problem, "' gest=", gest, " label='", drag_label.text, "'")
+	_save_shot("drag_green")
+	# 3) release -> popup
+	_qa_touch(green, false)
+	await _qa_wait(0.6)
+	print("QADRAG after release: ghost=", ghost_active, " popup=", popup.visible, " btn_disabled=", popup_build.disabled, " gest=", gest)
+	_save_shot("release_popup")
+	# 4) drag off the top (to the sky) and check it stays put and turns red
+	var gp := _screen_pos(ghost_pos + Vector3(0, 0.25, 0))
+	var before := ghost_pos
+	qa_last = gp
+	_qa_touch(gp, true)
+	await _qa_wait(0.2)
+	for i in range(1, 9):
+		_qa_drag_to(gp.lerp(Vector2(gp.x, 40), float(i) / 8.0))
+		await _qa_wait(0.05)
+	await _qa_wait(0.3)
+	print("QADRAG off-top: moved=%.3f off_top=%s label='%s' gest=%s" % [before.distance_to(ghost_pos), str(ghost_off_top), drag_label.text, gest])
+	_save_shot("drag_off_top")
+	_qa_touch(Vector2(gp.x, 40), false)
+	await _qa_wait(0.5)
+	print("QADRAG off-top release: popup=", popup.visible, " title='", popup_title.text, "' disabled=", popup_build.disabled)
+	# 5) quick horizontal flick on the top -> should orbit, no ghost
+	_close_popup()
+	var fl := _qa_find_finger(true)
+	var yaw0 := yaw
+	qa_last = fl
+	_qa_touch(fl, true)
+	for i in range(1, 6):
+		_qa_drag_to(fl + Vector2(30.0 * i, 2.0 * i))
+		await _qa_wait(0.02)
+	_qa_touch(fl + Vector2(150, 10), false)
+	await _qa_wait(0.3)
+	print("QADRAG flick: yaw change=%.2f ghost=%s" % [yaw - yaw0, str(ghost_active)])
+	# 6) slow drag on the top -> ghost follows
+	yaw = 0.0
+	yaw_vel = 0.0
+	_update_camera(0.0)
+	await _qa_wait(0.3)
+	var sl := _qa_find_finger(true)
+	qa_last = sl
+	_qa_touch(sl, true)
+	for i in range(1, 8):
+		_qa_drag_to(sl + Vector2(12.0 * i, 3.0 * i))
+		await _qa_wait(0.12)
+	print("QADRAG slow drag: ghost=%s gest=%s problem='%s' off=%s pos=%s" % [str(ghost_active), gest, ghost_problem, str(ghost_off_top), str(ghost_pos)])
+	_qa_touch(sl + Vector2(84, 21), false)
+	await _qa_wait(0.3)
+	yaw = 0.0
+	yaw_vel = 0.0
+	_update_camera(0.0)
+	await _qa_wait(0.3)
+	# 7) release on a red spot -> popup with Build disabled; press ghost and drag it to green
+	_close_popup()
+	qa_last = red
+	_qa_touch(red, true)
+	await _qa_wait(0.5)
+	_qa_touch(red, false)
+	await _qa_wait(0.4)
+	print("QADRAG red release: ghost=", ghost_active, " popup=", popup.visible, " title='", popup_title.text, "' disabled=", popup_build.disabled)
+	var gp2 := _screen_pos(ghost_pos + Vector3(0, 0.25, 0))
+	var held := ghost_pos
+	qa_last = gp2
+	_qa_touch(gp2, true)
+	await _qa_wait(0.45)
+	for i in range(1, 13):
+		_qa_drag_to(gp2.lerp(green, float(i) / 12.0))
+		await _qa_wait(0.06)
+	await _qa_wait(0.2)
+	print("QADRAG resume drag: moved=%.2f problem='%s' gest=%s" % [held.distance_to(ghost_pos), ghost_problem, gest])
+	_qa_touch(green, false)
+	await _qa_wait(0.4)
+	print("QADRAG resume release: popup=", popup.visible, " disabled=", popup_build.disabled)
+	# 8) tap elsewhere on the top cancels the ghost
+	var other := Vector2(-1, -1)
+	for cand in [Vector2(120, 900), Vector2(600, 900), Vector2(360, 1000), Vector2(150, 760), Vector2(580, 760)]:
+		var ch_ := _ray_hit(cand)
+		if not ch_.is_empty() and _is_top_point(ch_["position"]) and not _ghost_at(cand) and not _interactive_at(cand):
+			other = cand
+			break
+	qa_last = other
+	_qa_touch(other, true)
+	await _qa_wait(0.45)
+	_qa_touch(other, false)
+	await _qa_wait(0.3)
+	print("QADRAG tap elsewhere: ghost=", ghost_active, " popup=", popup.visible)
+	# 9) X cancels
+	qa_last = green
+	_qa_touch(green, true)
+	await _qa_wait(0.45)
+	_qa_touch(green, false)
+	await _qa_wait(0.4)
+	var before_x := ghost_active
+	popup_close.pressed.emit()
+	await _qa_wait(0.2)
+	print("QADRAG X: before=", before_x, " after ghost=", ghost_active, " popup=", popup.visible)
+	get_tree().quit()
+
+func _qa_seatdiff() -> void:
+	for w in 30:
+		await get_tree().physics_frame
+	var both := 0
+	var rawonly := 0
+	var seatonly := 0
+	var step := 0.1
+	var z := 3.4
+	while z >= -3.4:
+		var x := -3.4
+		while x <= 3.4:
+			var h := _ray(Vector3(x, 14, z), Vector3(x, 0, z))
+			if not h.is_empty():
+				var rt := _is_top_point(h["position"])
+				var sp := _seat(h["position"])
+				var stt: bool = (sp["pos"] as Vector3).y >= MIN_TOP_Y and _is_top_point(sp["pos"])
+				if rt and stt: both += 1
+				elif rt: rawonly += 1
+				elif stt: seatonly += 1
+			x += step
+		z -= step
+	print("SEATDIFF both_top=", both, " raw_top_seated_off=", rawonly, " raw_off_seated_top=", seatonly)
+	get_tree().quit()
 
 func _qa_grid() -> void:
 	for w in 30:
@@ -964,7 +1179,7 @@ func _refresh_ghost_popup() -> void:
 		popup_build.text = ("Build - %d Goo" % CANNON_COST) if goo >= CANNON_COST else ("Need %d Goo" % CANNON_COST)
 	else:
 		popup_title.text = "Can't build here"
-		popup_info.text = ghost_problem + " Tap another spot."
+		popup_info.text = ghost_problem + " Press the ghost and drag it somewhere else."
 		popup_build.disabled = true
 		popup_build.text = "Not here"
 
@@ -1452,12 +1667,19 @@ func _build_ui() -> void:
 	popup_build.pressed.connect(_on_build_pressed)
 	ph.add_child(popup_build)
 	popup_close = Button.new()
-	popup_close.text = "Close"
+	popup_close.text = "X"
 	_style_button(popup_close, Color(0.35, 0.38, 0.48))
 	popup_close.custom_minimum_size = Vector2(170, 86)
 	popup_close.pressed.connect(_close_popup)
 	ph.add_child(popup_close)
 	popup.visible = false
+	# small non-blocking label shown next to the ghost while dragging it
+	drag_label = _label("", 28)
+	drag_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	drag_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	drag_label.add_theme_stylebox_override("normal", _sb(Color(0.1, 0.12, 0.2, 0.82), 16))
+	drag_label.visible = false
+	root.add_child(drag_label)
 	ui_blockers.append(popup)
 	# overlay (game over / win)
 	overlay = PanelContainer.new()
@@ -1586,6 +1808,9 @@ func _refresh_popup() -> void:
 func _close_popup() -> void:
 	popup.visible = false
 	ghost_active = false
+	ghost_off_top = false
+	if drag_label:
+		drag_label.visible = false
 	if ghost:
 		ghost.visible = false
 	selected = null
@@ -2280,52 +2505,258 @@ func _update_camera(delta: float) -> void:
 	cam.look_at(tgt, Vector3.UP)
 
 # ---------------------------------------------------------------- input
+func _ray_hit(pos: Vector2) -> Dictionary:
+	var ro := cam.project_ray_origin(pos)
+	var rdir := cam.project_ray_normal(pos)
+	var q := PhysicsRayQueryParameters3D.create(ro, ro + rdir * 200.0)
+	return get_world_3d().direct_space_state.intersect_ray(q)
+
+# true when a surface hit is on the grassy top (same test as placement, without overlap checks)
+func _is_top_point(p: Vector3) -> bool:
+	if p.y < MIN_TOP_Y:
+		return false
+	var ci := astar.get_closest_point(p)
+	return ci >= 0 and astar.get_point_position(ci).distance_to(p) <= OFFTOP_NAV
+
+func _interactive_at(pos: Vector2) -> bool:
+	for o in orbs:
+		var od: OrbData = o
+		if not cam.is_position_behind(od.node.global_position) and _screen_pos(od.node.global_position).distance_to(pos) < TAP_RADIUS and not _occluded(od.node.global_position):
+			return true
+	for s in slots:
+		var sd: SlotData = s
+		if cam.is_position_behind(sd.pos):
+			continue
+		if _screen_pos(sd.pos).distance_to(pos) < TAP_RADIUS and not _occluded(sd.pos + Vector3(0, 0.15, 0)):
+			return true
+	return false
+
+func _ghost_at(pos: Vector2) -> bool:
+	if not ghost_active or ghost == null:
+		return false
+	return _screen_pos(ghost_pos + Vector3(0, 0.25, 0)).distance_to(pos) < 80.0
+
+func _press(pos: Vector2, index: int) -> void:
+	if touches.is_empty():
+		touch_blocked = _ui_blocks(pos)
+		press_pos = pos
+		press_ms = Time.get_ticks_msec()
+		dragging = false
+		yaw_vel = 0.0
+		gest = ""
+		gest_index = index
+		gest_press = pos
+		gest_last = pos
+		gest_ms = press_ms
+		gest_moved = false
+		gest_top_start = false
+		gest_on_ghost = false
+		if not touch_blocked:
+			_classify_press(pos)
+	touches[index] = pos
+	if touches.size() == 2:
+		# second finger: pinch-zoom; drop a ghost this gesture just created
+		if gest == "ghost" and not gest_had_ghost:
+			_close_popup()
+		gest = "orbit"
+		dragging = true
+		pinch_d0 = _pinch_dist()
+		pinch_z0 = zoom
+
+func _classify_press(pos: Vector2) -> void:
+	if _ghost_at(pos):
+		gest_on_ghost = true
+		_begin_ghost_drag(pos, true)
+		return
+	if _interactive_at(pos):
+		gest = "tap"
+		return
+	var hit := _ray_hit(pos)
+	if not hit.is_empty() and _is_top_point(hit["position"]):
+		gest_top_start = true
+		_begin_ghost_drag(pos, false)
+		return
+	gest = "orbit"
+
+func _begin_ghost_drag(pos: Vector2, on_ghost: bool) -> void:
+	gest = "ghost"
+	gest_had_ghost = ghost_active
+	gest_saved_pos = ghost_pos
+	gest_saved_normal = ghost_normal
+	if on_ghost:
+		grab_offset = _screen_pos(ghost_pos) - pos
+	else:
+		grab_offset = Vector2(0, -FINGER_LIFT)
+	popup.visible = false
+	_update_ghost_from_finger(pos)
+	if drag_label:
+		drag_label.visible = true
+
+func _update_ghost_from_finger(finger: Vector2) -> void:
+	var sample := finger + grab_offset
+	var hit := _ray_hit(sample)
+	if grab_offset != Vector2.ZERO and (hit.is_empty() or not _is_top_point(hit["position"])):
+		# the grabbed offset points off the top (sky or side): use the point under the finger instead
+		var fh := _ray_hit(finger)
+		if not fh.is_empty() and _is_top_point(fh["position"]):
+			hit = fh
+	if not hit.is_empty() and _is_top_point(hit["position"]):
+		ghost_off_top = false
+		_move_ghost(hit["position"])
+	elif ghost_active:
+		# off the top: stay at the last top point and show red
+		ghost_off_top = true
+		ghost_problem = "That's off the top of the hill."
+		_set_ghost_color(false)
+	else:
+		# new ghost whose first sample is off the top: start at the nearest top point
+		var probe: Vector3 = hit["position"] if not hit.is_empty() else Vector3(float(data["tower_axis"][0]), 6.0, float(data["tower_axis"][1]))
+		var ci := astar.get_closest_point(probe)
+		if ci >= 0:
+			_move_ghost(astar.get_point_position(ci))
+	_update_drag_label()
+
+func _set_ghost_color(ok: bool) -> void:
+	var mat := mat_ghost_ok if ok else mat_ghost_bad
+	for mi in [_first_mesh(ghost.get_child(0)), _first_mesh(ghost.get_child(1))]:
+		if mi:
+			(mi as MeshInstance3D).material_override = mat
+
+# move the ghost to a surface point (creates it if needed), without opening the popup
+func _move_ghost(p: Vector3) -> void:
+	if ghost == null:
+		var gm := _make_cannon_model(mat_ghost_ok)
+		ghost = gm["root"]
+		add_child(ghost)
+	ghost_active = true
+	selected = null
+	var seat := _seat(p)
+	p = seat["pos"]
+	var n: Vector3 = seat["normal"]
+	ghost_pos = p
+	ghost_normal = n
+	ghost_problem = _placement_problem(p, n)
+	_set_ghost_color(ghost_problem == "")
+	ghost.visible = true
+	var dir := door - p
+	ghost.global_transform = Transform3D(_tilt_basis(n) * Basis(Vector3.UP, atan2(-dir.x, -dir.z)), p + n * 0.005)
+	range_ring.visible = true
+	range_ring.global_position = p + Vector3(0, 0.25, 0)
+	hint.visible = false
+
+func _update_drag_label() -> void:
+	if drag_label == null:
+		return
+	if gest != "ghost" or not ghost_active:
+		drag_label.visible = false
+		return
+	var txt := "Release to place"
+	var ok := ghost_problem == "" and not ghost_off_top
+	if ghost_off_top:
+		txt = "Not on the grassy top"
+	elif ghost_problem != "":
+		txt = ghost_problem
+	drag_label.text = txt
+	drag_label.add_theme_color_override("font_color", Color(0.55, 1.0, 0.6) if ok else Color(1.0, 0.5, 0.45))
+	drag_label.visible = true
+	drag_label.reset_size()
+	var sp := _screen_pos(ghost_pos + _up_of(_tilt_basis(ghost_normal)) * 1.1)
+	var vs := get_viewport().get_visible_rect().size
+	var sz := drag_label.size
+	drag_label.position = Vector2(clampf(sp.x - sz.x * 0.5, 8, vs.x - sz.x - 8), clampf(sp.y - sz.y, 8, vs.y - sz.y - 8))
+
+func _orbit_by(rel_x: float) -> void:
+	var vw := get_viewport().get_visible_rect().size.x
+	var dy := -rel_x / vw * PI * 1.1
+	yaw += dy
+	var now := Time.get_ticks_msec()
+	var dts := maxf(0.008, (now - last_drag_ms) / 1000.0)
+	last_drag_ms = now
+	yaw_vel = lerpf(yaw_vel, clampf(dy / dts, -8.0, 8.0), 0.5)
+
+func _motion(pos: Vector2, rel: Vector2, index: int) -> void:
+	touches[index] = pos
+	if touch_blocked:
+		return
+	if touches.size() >= 2:
+		var d := _pinch_dist()
+		if pinch_d0 > 1.0 and d > 1.0:
+			zoom = clampf(pinch_z0 * pinch_d0 / d, ZOOM_MIN, ZOOM_MAX)
+		return
+	if index != gest_index:
+		return
+	var moved := pos.distance_to(gest_press)
+	if moved > 14.0:
+		gest_moved = true
+	if gest == "ghost":
+		# quick, mostly horizontal flick that started on the top -> orbit instead
+		var dx := absf(pos.x - gest_press.x)
+		var dyv := absf(pos.y - gest_press.y)
+		var dt_s := maxf(0.001, (Time.get_ticks_msec() - gest_ms) / 1000.0)
+		if gest_top_start and dt_s * 1000.0 < FLICK_MS and dx > FLICK_PX and dx > 2.0 * dyv and dx / dt_s > FLICK_SPEED:
+			if gest_had_ghost:
+				_move_ghost(gest_saved_pos)
+				ghost_normal = gest_saved_normal
+			else:
+				_close_popup()
+			ghost_off_top = false
+			gest = "orbit"
+			dragging = true
+			if drag_label:
+				drag_label.visible = false
+			_orbit_by(pos.x - gest_press.x)
+			return
+		_update_ghost_from_finger(pos)
+		return
+	if gest == "tap" and gest_moved:
+		gest = "orbit"
+	if not dragging and moved > 14.0:
+		dragging = true
+	if dragging:
+		_orbit_by(rel.x)
+
+func _release(pos: Vector2, index: int) -> void:
+	var single := touches.size() == 1
+	touches.erase(index)
+	if single and not touch_blocked and index == gest_index:
+		if gest == "ghost":
+			# a plain tap on the top away from an existing ghost cancels it
+			if gest_had_ghost and not gest_on_ghost and not gest_moved and pos.distance_to(gest_press) < 14.0:
+				_close_popup()
+			else:
+				_end_ghost_drag()
+		elif gest == "tap" or (gest == "orbit" and not dragging):
+			if not gest_moved and Time.get_ticks_msec() - press_ms < 600:
+				_on_tap(pos)
+	if touches.is_empty():
+		if Time.get_ticks_msec() - last_drag_ms > 90:
+			yaw_vel = 0.0
+		touch_blocked = false
+		gest = ""
+
+func _end_ghost_drag() -> void:
+	if ghost_off_top and ghost_active:
+		ghost_problem = "That's off the top of the hill."
+		_set_ghost_color(false)
+	if drag_label:
+		drag_label.visible = false
+	if not ghost_active:
+		return
+	popup.visible = true
+	_refresh_ghost_popup()
+
 func _unhandled_input(event: InputEvent) -> void:
 	if state == "over" or state == "won":
 		return
 	if event is InputEventScreenTouch:
 		var e := event as InputEventScreenTouch
 		if e.pressed:
-			if touches.is_empty():
-				touch_blocked = _ui_blocks(e.position)
-				press_pos = e.position
-				press_ms = Time.get_ticks_msec()
-				dragging = false
-				yaw_vel = 0.0
-			touches[e.index] = e.position
-			if touches.size() == 2:
-				dragging = true
-				pinch_d0 = _pinch_dist()
-				pinch_z0 = zoom
+			_press(e.position, e.index)
 		else:
-			var single := touches.size() == 1
-			touches.erase(e.index)
-			if single and not dragging and not touch_blocked and Time.get_ticks_msec() - press_ms < 600:
-				_on_tap(e.position)
-			if touches.is_empty():
-				if Time.get_ticks_msec() - last_drag_ms > 90:
-					yaw_vel = 0.0
-				touch_blocked = false
+			_release(e.position, e.index)
 	elif event is InputEventScreenDrag:
 		var e := event as InputEventScreenDrag
-		touches[e.index] = e.position
-		if touch_blocked:
-			return
-		if touches.size() >= 2:
-			var d := _pinch_dist()
-			if pinch_d0 > 1.0 and d > 1.0:
-				zoom = clampf(pinch_z0 * pinch_d0 / d, ZOOM_MIN, ZOOM_MAX)
-			return
-		if not dragging and e.position.distance_to(press_pos) > 14.0:
-			dragging = true
-		if dragging:
-			var vw := get_viewport().get_visible_rect().size.x
-			var dy := -e.relative.x / vw * PI * 1.1
-			yaw += dy
-			var now := Time.get_ticks_msec()
-			var dts := maxf(0.008, (now - last_drag_ms) / 1000.0)
-			last_drag_ms = now
-			yaw_vel = lerpf(yaw_vel, clampf(dy / dts, -8.0, 8.0), 0.5)
+		_motion(e.position, e.relative, e.index)
 	elif event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
 		if mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_UP:
@@ -2385,10 +2816,7 @@ func _on_tap(pos: Vector2) -> void:
 	var rdir := cam.project_ray_normal(pos)
 	var q := PhysicsRayQueryParameters3D.create(ro, ro + rdir * 200.0)
 	var hit := get_world_3d().direct_space_state.intersect_ray(q)
-	if hit.is_empty() or state == "over" or state == "won":
-		_close_popup()
-		return
-	_show_ghost(hit["position"], (hit["normal"] as Vector3).normalized())
+	_close_popup()
 
 # ---------------------------------------------------------------- web bridge (for automated tests)
 func _publish_js() -> void:
